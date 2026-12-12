@@ -19,7 +19,7 @@ export async function triggerWorkflow(env, fetchImpl = fetch) {
   try {
     res = await fetchImpl(url, {
       method: "POST",
-      redirect: "error",
+      redirect: "manual",
       headers: {
         Authorization: `Bearer ${pat}`,
         Accept: "application/vnd.github+json",
@@ -30,8 +30,8 @@ export async function triggerWorkflow(env, fetchImpl = fetch) {
       body: JSON.stringify({ ref }),
       signal: AbortSignal.timeout(15000),
     });
-  } catch {
-    throw new Error("GitHub request failed");
+  } catch (err) {
+    throw new Error(`GitHub request failed (${err?.name ?? "Error"})`);
   }
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
 }
