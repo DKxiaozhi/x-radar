@@ -75,42 +75,79 @@ def report_failure(label, exc):
     print(f"{label} 失败 ({type(exc).__name__} {status})", file=sys.stderr)
 
 
+MAX_SEARCH_LOOKBACK = 6 * 3600
+
+
+def search_timestamp(tweet, start):
+    return fetcher.timestamp(tweet) if tweet.get("createdAt") else start
+
+
 def monitor_users(args, http, records, users, translate, deliver, minimum, seen, interval, tz):
     start = int(time.time())
-    record = records.get("users", {"sent_ids": []})
-    first = not record.get("last_checked_ts")
-    if interval and not first and start - record["last_checked_ts"] < interval:
-        return False
+    record = records["users"]
+    first = "last_checked_ts" not in record
+    first_seen = record.setdefault("first_seen", {})
+    for name in users:
+        first_seen.setdefault(state.rss_url_hash(name.lower()), start)
 
     check = args.command == "test-x"
     replies, retweets = flag("INCLUDE_REPLIES"), flag("INCLUDE_RETWEETS")
     batches = fetcher.search_batches(users, replies, retweets)
-    anchor = record.get("scan_since") or record.get("last_checked_ts")
-    since = None if first or check else max(0, anchor - 300)
-    # Only cursors depend on the query layout. The watermark survives edits.
     layout = state.search_layout(batches, replies, retweets)
-    cursors = dict(record.get("cursors", {})) if record.get("layout") == layout else {}
-    windows = dict(record.get("cursor_windows", {})) if cursors else {}
+    if record.get("layout") != layout:
+        record.update(layout=layout, failures={})
+        record.pop("cursors", None)
+        record.pop("cursor_windows", None)
+    failures = record.setdefault("failures", {})
+    previous_failures = failures.copy()
+    anchor = record.get("scan_since") or record.get("last_checked_ts", start)
+    if start - anchor > MAX_SEARCH_LOOKBACK:
+        skipped_hours = max(1, round((start - anchor - MAX_SEARCH_LOOKBACK) / 3600))
+        print(f"User search 跳过了 {skipped_hours} 小时")
+        anchor = record["scan_since"] = start - MAX_SEARCH_LOOKBACK
+        record.pop("cursors", None)
+        record.pop("cursor_windows", None)
+    since = None if first or check else max(0, anchor - 300)
+    cursors = dict(record.get("cursors", {}))
+    windows = dict(record.get("cursor_windows", {}))
     incomplete = failed = False
-    baseline = set()
+    baseline = {}
+    floor = int(record.get("baseline_id", -1))
     latest = None
 
+    def fail(idx, exc):
+        report_failure(f"User batch #{idx}", exc)
+        count = previous_failures.get(idx, {}).get("count", 0) + 1
+        backoff = min(3600, 300 * 2 ** min(count - 1, 4))
+        failures[idx] = dict(count=count, retry_after=start + backoff)
+
     def persist():
-        if not args.dry_run:
-            records["users"] = record
+        if not args.dry_run and not check:
             state.save(records)
 
+    if interval and not first and start - record["last_checked_ts"] < interval:
+        persist()
+        return False
+
     def send(tweet):
+        ts = search_timestamp(tweet, start)
         if not process_post(args, tweet, translate, deliver, minimum, tz, private=True):
             raise notifier.DeliveryError("所有推送渠道均失败")
         seen.add(tweet["id"])
         if not first:
-            state.remember_users(record, [tweet["id"]])
+            state.remember_users(record, {tweet["id"]: ts})
+            if record.get("retry_id") == tweet["id"]:
+                record.pop("retry_id")
             persist()
 
     for index, batch in enumerate(batches, 1):
         label = f"User batch #{index}"
         idx = str(index)
+        retry_after = failures.get(idx, {}).get("retry_after", 0)
+        if start < retry_after and not (check or args.send_latest or args.dry_run):
+            print(f"{label} 退避中，跳过")
+            incomplete = True
+            continue
         try:
             resume = None if first or check or args.send_latest else cursors.get(idx)
             query_since, started = windows[idx] if resume else (since, start)
@@ -132,17 +169,26 @@ def monitor_users(args, http, records, users, translate, deliver, minimum, seen,
                 print(f"{label} 本页共 {len(rows)} 条")
                 continue
             if first:
-                baseline.update(t["id"] for t in rows)
+                baseline.update((t["id"], search_timestamp(t, start)) for t in rows)
             if args.send_latest:
                 for tweet in rows:
-                    if tweet["id"] not in seen and fetcher.eligible(tweet, replies, retweets):
+                    if (tweet["id"] not in seen and int(tweet["id"]) > floor
+                            and fetcher.eligible(tweet, replies, retweets)):
                         if latest is None or int(tweet["id"]) > int(latest["id"]):
                             latest = tweet
-                            latest_label = label
+                            latest_idx = idx
             elif not first:
                 count = 0
                 for tweet in rows:
                     if tweet["id"] in seen or not fetcher.eligible(tweet, replies, retweets):
+                        continue
+                    if int(tweet["id"]) <= floor:
+                        continue
+                    handle = (tweet.get("author") or {}).get("userName", "").lower()
+                    joined = first_seen.get(state.rss_url_hash(handle))
+                    if (joined is not None and tweet.get("createdAt")
+                            and tweet["id"] != record.get("retry_id")
+                            and fetcher.timestamp(tweet) < joined):
                         continue
                     if count >= args.max_per_list:
                         incomplete = True
@@ -156,43 +202,49 @@ def monitor_users(args, http, records, users, translate, deliver, minimum, seen,
                     else:
                         cursors.pop(idx, None)
                         windows.pop(idx, None)
+            failures.pop(idx, None)
             print(f"{label} 检查完成")
         except Exception as exc:
-            report_failure(label, exc)
+            fail(idx, exc)
             failed = True
 
-    if check or (first and failed):
+    if check:
+        return failed
+    if first and (failed or incomplete):
+        persist()  # Retain backoff without committing a partial baseline.
         return failed
     if latest and not failed:
         try:
             send(latest)
         except Exception as exc:
-            report_failure(latest_label, exc)
+            fail(latest_idx, exc)
             failed = True
     if first:
+        if baseline:
+            record["baseline_id"] = str(max(map(int, baseline)))
         if failed:
-            return True
-        # Retire legacy per-account records only after a successful baseline.
-        for key in list(records):
-            if key.startswith("user:"):
-                del records[key]
-        state.remember_users(record, sorted(baseline, key=int))
+            tid = record["retry_id"] = latest["id"]
+            record["baseline_id"] = str(int(tid) - 1)
+            anchor = max(start - MAX_SEARCH_LOOKBACK, min(start, baseline.pop(tid)))
+        state.remember_users(record, {tid: baseline[tid] for tid in sorted(baseline, key=int)})
+        record["last_checked_ts"] = start
     elif args.send_latest:
         if failed:
             record["scan_since"] = anchor
-            persist()
+        persist()
         return failed  # Leave all other posts for the next regular poll.
 
     if cursors:
-        record.update(cursors=cursors, layout=layout, cursor_windows=windows)
+        record.update(cursors=cursors, cursor_windows=windows)
     else:
-        for field in ("cursors", "layout", "cursor_windows"):
-            record.pop(field, None)
+        record.pop("cursors", None)
+        record.pop("cursor_windows", None)
     if failed or incomplete or cursors:
         record["scan_since"] = anchor
     else:
         record["last_checked_ts"] = start
         record.pop("scan_since", None)
+    state.prune_users(record, record.get("scan_since", start))
     persist()
     return failed
 
@@ -375,6 +427,7 @@ def execute(args, http, config, sources=None):
     records = {}
     if args.command == "run":
         records = state.load()
+    migrated = users and state.prepare_users(records, int(time.time()))
     x_keys = ids + (["users"] if users else [])
     seen = {tid for key in x_keys for tid in records.get(key, {}).get("sent_ids", [])}
     rss_seen = {h for key in feeds for h in records.get(key, {}).get("url_hashes", [])}
@@ -393,7 +446,7 @@ def execute(args, http, config, sources=None):
                 failed = True
     if users:
         failed |= monitor_users(args, http, records, users, translate, deliver,
-                                minimum, seen, interval, tz)
+                                minimum, seen, 0 if migrated else interval, tz)
     return int(failed)
 
 

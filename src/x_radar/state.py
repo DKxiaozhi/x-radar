@@ -59,5 +59,50 @@ def search_layout(batches, replies, retweets):
     return hashlib.sha256(encoded).hexdigest()
 
 
-def remember_users(record, ids):
-    record["sent_ids"] = list(dict.fromkeys([*record["sent_ids"], *ids]))[-1000:]
+def prepare_users(records, start):
+    """Upgrade old records before List polling builds its shared dedup set."""
+    legacy = {}
+    if "users" not in records:
+        legacy = {k: records.pop(k) for k in list(records) if k.startswith("user:")}
+        record = records["users"] = dict(sent_ids=[], sent_ts={}, first_seen={})
+        if legacy:
+            times = [old.get(field) for old in legacy.values()
+                     for field in ("scan_since", "last_checked_ts")]
+            migrated = min((t for t in times if isinstance(t, int) and t > 0), default=start)
+            record["last_checked_ts"] = migrated
+            sent = record["sent_ts"]
+            for key, old in legacy.items():
+                checked = old.get("last_checked_ts")
+                if not isinstance(checked, int) or checked <= 0:
+                    checked = migrated
+                record["first_seen"][key.removeprefix("user:")] = checked
+                for tid in old.get("sent_ids", []):
+                    sent[tid] = max(checked, sent.get(tid, 0))
+            record["sent_ids"] = list(record["sent_ts"])
+
+    record = records["users"]
+    # Old aggregate records have no publication dates. Protect them for this scan.
+    sent = record.setdefault("sent_ts", {})
+    for tid in record.setdefault("sent_ids", []):
+        sent.setdefault(tid, start)
+    return bool(legacy)
+
+
+def remember_users(record, timestamps):
+    sent = record["sent_ts"]
+    for tid, ts in timestamps.items():
+        if tid not in sent:
+            record["sent_ids"].append(tid)
+        sent[tid] = ts
+
+
+def prune_users(record, min_active_since):
+    sent = record["sent_ts"]
+    excess = len(sent) - 1000
+    if excess <= 0:
+        return
+    cutoff = min_active_since - 300
+    expired = (tid for tid in record["sent_ids"] if sent[tid] < cutoff)
+    for tid in sorted(expired, key=sent.get)[:excess]:
+        del sent[tid]
+    record["sent_ids"] = [tid for tid in record["sent_ids"] if tid in sent]
