@@ -286,15 +286,14 @@ def test_throttled_cursor_preserves_window(system, monkeypatch):
 def test_private_sources(system, monkeypatch, capsys):
     monkeypatch.setenv("X_USERNAMES", " @Alice, alice , ,BOB,@Bob ")
     assert cli.main(["run"]) == 0 and not system.sent
-    assert set(state.load()) == {"10", "user:" + state.rss_url_hash("alice"),
-                                 "user:" + state.rss_url_hash("bob")}
+    assert set(state.load()) == {"10", "users"}
     assert "alice" not in state.PATH.read_text()
     system.rows.append(tweet(3, text="@alice"))
     for args in (["test-x"], ["run", "--dry-run"], ["run"]):
         assert cli.main(args) == 0
     assert len(system.sent) == 1
     logs = capsys.readouterr()
-    assert "User #2" in logs.out
+    assert "User batch #1 本页共 3 条" in logs.out
     assert "alice" not in (logs.out + logs.err).lower()
     state.PATH.unlink()
     assert cli.main(["run"]) == 0 and len(system.sent) == 1
@@ -305,25 +304,28 @@ def test_user_pages(system, monkeypatch):
     monkeypatch.setenv("X_USERNAMES", "@Alice")
     pages = [
         ([tweet(1)], "old"), ([tweet(6)], "tl:a"), ([tweet(5, isReply=True)], "b"),
-        ([tweet(4, retweeted_tweet={})], "c"), ([tweet(3), tweet(1)], "old"),
+        ([tweet(4, retweeted_tweet={})], "c"), ([tweet(3), tweet(1)], None),
     ]
     cursors = []
 
     def handle(req):
-        assert req.url.path == "/twitter/user/last_tweets"
+        assert req.url.path == "/twitter/tweet/advanced_search"
         params = req.url.params
-        assert params["userName"] == "alice" and params["includeReplies"] == "false"
-        assert "sinceTime" not in params and "listId" not in params
+        assert req.method == "GET" and req.headers["X-API-Key"] == "fake"
+        assert params["queryType"] == "Latest"
+        assert params["query"].startswith("from:alice ")
+        assert (" since:" in params["query"]) == bool(cursors)
+        assert params["query"].endswith(" -filter:replies -filter:retweets")
         cursors.append(params.get("cursor"))
         rows, cursor = pages.pop(0)
-        return httpx.Response(200, json={"status": "success", "data": {"tweets": rows},
-                                         "has_next_page": True, "next_cursor": cursor})
+        return httpx.Response(200, json={"data": {"tweets": rows},
+                                         "has_next_page": bool(cursor), "next_cursor": cursor})
 
     system.user_handler = handle
     for count in (0, 1, 2):
         assert cli.main(["run"]) == 0 and len(system.sent) == count
     assert cursors == [None, None, "tl:a", "b", "c"]
-    assert "cursor" not in next(iter(state.load().values()))
+    assert set(state.load()["users"]) == {"last_checked_ts", "sent_ids"}
 
 
 def test_cache_rotation(tmp_path, monkeypatch):
@@ -338,3 +340,216 @@ def test_cache_rotation(tmp_path, monkeypatch):
     cache.transform("save", "fake")
     cache.transform("restore", "rotated")
     assert state.load() == {}
+
+
+@pytest.mark.parametrize("replies,retweets", [(False, False), (True, False), (False, True), (True, True)])
+def test_search_batches(replies, retweets):
+    names = [f"user{i:011}" for i in range(155)]
+    batches = fetcher.search_batches(names, replies, retweets)
+    assert len(batches) > 1 and [n for batch in batches for n in batch] == names
+    for i, batch in enumerate(batches):
+        query = fetcher.search_query(batch, 1796805041, replies, retweets)
+        assert len(query) <= 512
+        assert ("-filter:replies" in query) == (not replies)
+        assert ("-filter:retweets" in query) == (not retweets)
+        if i + 1 < len(batches):
+            assert len(fetcher.search_query(batch + batches[i + 1][:1], 0, replies, retweets)) > 512
+
+
+def test_search_query():
+    assert fetcher.search_query(["OpenAI", "sama"], 1796805041) == (
+        "(from:OpenAI OR from:sama) since:2026-12-09_08:30:41_UTC -filter:replies -filter:retweets"
+    )
+    assert fetcher.search_query(["alice"], None, True, True) == "from:alice"
+    with pytest.raises(ValueError):
+        fetcher.search_batches(["alice"], max_length=12)
+
+
+@pytest.mark.parametrize("body", [
+    None, {}, {"status": "error", "tweets": []}, {"tweets": {}}, {"data": None},
+    {"tweets": [tweet("非数字")]}, {"tweets": [tweet("１２")]},
+    {"tweets": [], "has_next_page": True, "next_cursor": "loop"},
+])
+def test_invalid_search(body):
+    with httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(
+        200, content=json.dumps(body)
+    ))) as client:
+        with pytest.raises(ValueError, match="返回错误|ID 异常|游标异常"):
+            fetcher.fetch_search(client, "key", ["alice"], cursor="loop")
+
+
+@pytest.fixture
+def users(system, monkeypatch):
+    monkeypatch.delenv("X_LIST_IDS")
+    monkeypatch.setenv("X_USERNAMES", "alice,bob")
+    system.clock = Mock(return_value=10000)
+    monkeypatch.setattr(cli.time, "time", system.clock)
+    return system
+
+
+@pytest.fixture
+def batches(users, monkeypatch):
+    names = [f"private{i:08}" for i in range(22)]
+    monkeypatch.setenv("X_USERNAMES", ",".join(names))
+    users.search = Mock()
+    monkeypatch.setattr(fetcher, "fetch_search", users.search)
+    users.search.side_effect = [([tweet(1)], "skip"), ([tweet(2)], None)]
+    assert cli.main(["run"]) == 0 and not users.sent
+    assert state.load() == {"users": {"last_checked_ts": 10000, "sent_ids": ["1", "2"]}}
+    for call in users.search.call_args_list:
+        assert call.kwargs["since"] is None and call.kwargs["pages"] == 1
+    users.clock.return_value += 900
+    return users
+
+
+def test_search_partial_retry(batches, capsys):
+    def search(http, key, batch, **kwargs):
+        assert kwargs["since"] == 9700 and kwargs["pages"] == 3
+        if "private00000000" in batch:
+            return [tweet(3)], None
+        assert state.load()["users"]["sent_ids"] == ["1", "2", "3"]
+        raise httpx.ReadTimeout(fetcher.search_query(batch, 9700))
+
+    batches.search.side_effect = search
+    assert cli.main(["run"]) == 1
+    assert state.load()["users"] == dict(last_checked_ts=10000, scan_since=10000,
+                                         sent_ids=["1", "2", "3"])
+    batches.search.side_effect = [([tweet(3)], None), ([tweet(3), tweet(4)], None)]
+    assert cli.main(["run"]) == 0
+    assert len(batches.sent) == 2 and "/4" in batches.sent[-1]
+    assert state.load()["users"] == dict(last_checked_ts=10900, sent_ids=["1", "2", "3", "4"])
+    logs = capsys.readouterr()
+    assert "User batch #2 失败 (ReadTimeout" in logs.err
+    for secret in ("private", "alice", "from:", "since:", "filter:"):
+        assert secret not in logs.out + logs.err
+
+
+@pytest.mark.parametrize("cause", ["delivery", "limit", "cursor"])
+def test_search_incomplete(batches, cause):
+    batches.fail = cause == "delivery"
+    rows = [tweet(3), tweet(4)]
+    batches.search.side_effect = [(rows, "more" if cause == "cursor" else None), ([], None)]
+    assert cli.main(["run", "--max-per-list", "1" if cause == "limit" else "60"]) == int(batches.fail)
+    record = state.load()["users"]
+    assert record["last_checked_ts"] == record["scan_since"] == 10000
+    assert len(batches.sent) == {"delivery": 0, "limit": 1, "cursor": 2}[cause]
+    batches.fail = False
+    batches.search.side_effect = [([tweet(5)] if cause == "cursor" else rows, None), ([], None)]
+    assert cli.main(["run"]) == 0
+    assert batches.search.call_args_list[-2].kwargs["cursor"] == ("more" if cause == "cursor" else None)
+    assert len(batches.sent) == (3 if cause == "cursor" else 2)
+    assert state.load()["users"]["last_checked_ts"] == 10900
+    assert "scan_since" not in state.load()["users"]
+
+
+def test_search_membership_change(users, monkeypatch):
+    queries = []
+
+    def handle(req):
+        query = req.url.params["query"]
+        queries.append(query)
+        rows = [tweet(1), tweet(2)] if len(queries) == 1 else [tweet(1), tweet(3)]
+        if "charlie" in query and " since:" not in query:
+            rows.append(tweet(10))
+        return httpx.Response(200, json={"tweets": rows, "has_next_page": False})
+
+    users.user_handler = handle
+    assert cli.main(["run"]) == 0
+    monkeypatch.setenv("X_USERNAMES", "alice,charlie")
+    monkeypatch.setenv("POLL_INTERVAL_MINUTES", "15")
+    users.clock.return_value += 899
+    assert cli.main(["run"]) == 0 and len(queries) == 1
+    users.clock.return_value += 1
+    assert cli.main(["run"]) == 0
+    assert queries == [fetcher.search_query(["alice", "bob"]),
+                       fetcher.search_query(["alice", "charlie"], 9700)]
+    assert len(users.sent) == 1 and "/3" in users.sent[0]
+    assert state.load()["users"]["last_checked_ts"] == 10900
+
+
+def test_search_latest_retry(batches):
+    state.PATH.unlink()
+    batches.search.side_effect = [([tweet(9)], None), ([tweet(8), tweet(10, isReply=True)], None)] * 2
+    batches.fail = True
+    assert cli.main(["run", "--send-latest"]) == 1
+    assert not state.PATH.exists()
+    batches.fail = False
+    assert cli.main(["run", "--send-latest"]) == 0
+    assert len(batches.sent) == 1 and "/9" in batches.sent[0]
+    assert set(state.load()["users"]["sent_ids"]) == {"8", "9", "10"}
+
+
+def test_search_cursor_invalidated_on_edit(batches, monkeypatch):
+    batches.search.side_effect = [([], "more"), ([], None), ([tweet(3)], None)]
+    assert cli.main(["run"]) == 0
+    monkeypatch.setenv("X_USERNAMES", "alice")
+    assert cli.main(["run"]) == 0
+    assert batches.search.call_args.kwargs["cursor"] is None
+    assert batches.search.call_args.kwargs["since"] == 9700
+    assert len(batches.sent) == 1
+
+
+def test_user_history_limit():
+    record = {"sent_ids": ["0"]}
+    state.remember_users(record, map(str, range(1, 1002)))
+    assert record["sent_ids"] == list(map(str, range(2, 1002)))
+
+
+def test_cache_without_key(tmp_path, monkeypatch):
+    import runpy
+    import sys
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("TWITTERAPI_IO_KEY", raising=False)
+    monkeypatch.setattr(sys, "argv", ["cache", "restore"])
+    state.save({"rss": {}})
+    monkeypatch.delitem(sys.modules, "x_radar.cache", raising=False)
+    runpy.run_module("x_radar.cache", run_name="__main__")
+    assert state.load() == {"rss": {}}
+
+
+def test_search_late_cursor_catches_new_arrivals(users, monkeypatch):
+    search = Mock(side_effect=[([], None), ([tweet(3)], "older"), ([tweet(2)], None),
+                               ([tweet(3), tweet(4)], None)])
+    monkeypatch.setattr(fetcher, "fetch_search", search)
+    for now in (10000, 11000, 12000):
+        users.clock.return_value = now
+        assert cli.main(["run"]) == 0
+    assert [c.kwargs["since"] for c in search.call_args_list] == [None, 9700, 9700, 10700]
+    assert state.load()["users"] == dict(last_checked_ts=12000, sent_ids=["3", "2", "4"])
+    assert len(users.sent) == 3
+
+
+def test_search_failed_baseline(batches):
+    state.PATH.unlink()
+    batches.search.side_effect = [([tweet(3)], None), ValueError()]
+    assert cli.main(["run", "--send-latest"]) == 1
+    assert not state.PATH.exists() and not batches.sent
+
+
+def test_search_latest_leaves_other_posts(batches):
+    rows = [([tweet(4)], None), ([tweet(5)], None)]
+    batches.search.side_effect = rows * 2
+    assert cli.main(["run", "--send-latest"]) == 0
+    assert state.load()["users"]["last_checked_ts"] == 10000
+    assert cli.main(["run"]) == 0
+    assert len(batches.sent) == 2 and "/5" in batches.sent[0] and "/4" in batches.sent[1]
+
+
+def test_search_migration_and_private_preview(users, capsys):
+    legacy = {"user:" + state.rss_url_hash("alice"): state.baseline([tweet(1)], 9000)}
+    state.save(legacy)
+    assert cli.main(["test-x"]) == 0
+    assert capsys.readouterr().out == "User batch #1 本页共 2 条\n"
+    assert state.load() == legacy
+    assert cli.main(["run"]) == 0 and not users.sent
+    assert set(state.load()) == {"users"}
+
+
+def test_search_exact_limit():
+    names = [f"user{i:011}" for i in range(18)]
+    remaining = 512 - len(fetcher.search_query(names, 0)) - len(" OR from:")
+    names.append("x" * remaining)
+    assert 1 <= remaining <= 15
+    assert len(fetcher.search_query(names, 0)) == 512
+    assert fetcher.search_batches(names + ["z"]) == [names, ["z"]]

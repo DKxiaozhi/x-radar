@@ -56,8 +56,149 @@ def quiet_now(hours, now):
     return start <= current < end
 
 
+def process_post(args, tweet, translate, deliver, minimum, tz, private):
+    original = content(tweet)
+    result = translate(original)
+    if not result["fallback"] and translator.LEVELS.index(result["importance"]) < minimum:
+        return True
+    message = notifier.notification(tweet, result, tz, original=original, style=args.style)
+    if args.dry_run:
+        if not private:
+            print(notifier.render(message))
+        return True
+    return deliver(message)
+
+
+def report_failure(label, exc):
+    # HTTP errors may contain credentials or the full search query.
+    status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else ""
+    print(f"{label} 失败 ({type(exc).__name__} {status})", file=sys.stderr)
+
+
+def monitor_users(args, http, records, users, translate, deliver, minimum, seen, interval, tz):
+    start = int(time.time())
+    record = records.get("users", {"sent_ids": []})
+    first = not record.get("last_checked_ts")
+    if interval and not first and start - record["last_checked_ts"] < interval:
+        return False
+
+    check = args.command == "test-x"
+    replies, retweets = flag("INCLUDE_REPLIES"), flag("INCLUDE_RETWEETS")
+    batches = fetcher.search_batches(users, replies, retweets)
+    anchor = record.get("scan_since") or record.get("last_checked_ts")
+    since = None if first or check else max(0, anchor - 300)
+    # Only cursors depend on the query layout. The watermark survives edits.
+    layout = state.search_layout(batches, replies, retweets)
+    cursors = dict(record.get("cursors", {})) if record.get("layout") == layout else {}
+    windows = dict(record.get("cursor_windows", {})) if cursors else {}
+    incomplete = failed = False
+    baseline = set()
+    latest = None
+
+    def persist():
+        if not args.dry_run:
+            records["users"] = record
+            state.save(records)
+
+    def send(tweet):
+        if not process_post(args, tweet, translate, deliver, minimum, tz, private=True):
+            raise notifier.DeliveryError("所有推送渠道均失败")
+        seen.add(tweet["id"])
+        if not first:
+            state.remember_users(record, [tweet["id"]])
+            persist()
+
+    for index, batch in enumerate(batches, 1):
+        label = f"User batch #{index}"
+        idx = str(index)
+        try:
+            resume = None if first or check or args.send_latest else cursors.get(idx)
+            query_since, started = windows[idx] if resume else (since, start)
+            rows, cursor = fetcher.fetch_search(
+                http, setting("TWITTERAPI_IO_KEY"), batch, since=query_since,
+                replies=replies, retweets=retweets, pages=1 if first or check else 3,
+                cursor=resume,
+            )
+            # A long pagination gap can put new arrivals outside the next overlap.
+            # Catch up before closing the scan, keeping each cursor with its query.
+            if resume and not cursor and start - started > 300:
+                query_since, started = max(0, started - 300), start
+                recent, cursor = fetcher.fetch_search(
+                    http, setting("TWITTERAPI_IO_KEY"), batch, since=query_since,
+                    replies=replies, retweets=retweets, pages=3,
+                )
+                rows = rows + recent
+            if check:
+                print(f"{label} 本页共 {len(rows)} 条")
+                continue
+            if first:
+                baseline.update(t["id"] for t in rows)
+            if args.send_latest:
+                for tweet in rows:
+                    if tweet["id"] not in seen and fetcher.eligible(tweet, replies, retweets):
+                        if latest is None or int(tweet["id"]) > int(latest["id"]):
+                            latest = tweet
+                            latest_label = label
+            elif not first:
+                count = 0
+                for tweet in rows:
+                    if tweet["id"] in seen or not fetcher.eligible(tweet, replies, retweets):
+                        continue
+                    if count >= args.max_per_list:
+                        incomplete = True
+                        break  # Replay this page, skipping IDs already persisted.
+                    send(tweet)
+                    count += 1
+                else:
+                    if cursor:
+                        cursors[idx] = cursor
+                        windows[idx] = (query_since, started)
+                    else:
+                        cursors.pop(idx, None)
+                        windows.pop(idx, None)
+            print(f"{label} 检查完成")
+        except Exception as exc:
+            report_failure(label, exc)
+            failed = True
+
+    if check or (first and failed):
+        return failed
+    if latest and not failed:
+        try:
+            send(latest)
+        except Exception as exc:
+            report_failure(latest_label, exc)
+            failed = True
+    if first:
+        if failed:
+            return True
+        # Retire legacy per-account records only after a successful baseline.
+        for key in list(records):
+            if key.startswith("user:"):
+                del records[key]
+        state.remember_users(record, sorted(baseline, key=int))
+    elif args.send_latest:
+        if failed:
+            record["scan_since"] = anchor
+            persist()
+        return failed  # Leave all other posts for the next regular poll.
+
+    if cursors:
+        record.update(cursors=cursors, layout=layout, cursor_windows=windows)
+    else:
+        for field in ("cursors", "layout", "cursor_windows"):
+            record.pop(field, None)
+    if failed or incomplete or cursors:
+        record["scan_since"] = anchor
+    else:
+        record["last_checked_ts"] = start
+        record.pop("scan_since", None)
+    persist()
+    return failed
+
+
 def monitor(args, http, records, key, translate, deliver, minimum, seen, interval, tz, url=None,
-            username=None, private=False):
+            private=False):
     start = int(time.time())
     record = records.get(key)
     if interval and record and start - record["last_checked_ts"] < interval:
@@ -70,15 +211,11 @@ def monitor(args, http, records, key, translate, deliver, minimum, seen, interva
         current_ids = {row["id"] for row in rows}
     else:
         replies, retweets = flag("INCLUDE_REPLIES"), flag("INCLUDE_RETWEETS")
-        floor = None
-        if username and not (first or check):
-            floor = int(record.get("scan_floor", record["baseline_id"]))
         rows, cursor = fetcher.fetch(
             http, setting("TWITTERAPI_IO_KEY"), key,
             since=None if first or check else state.since(record),
             replies=replies, cursor=None if first or check else record.get("cursor"),
             pages=1 if first or check else 3,
-            **({"username": username, "floor": floor} if username else {}),
         )
     if check:
         for row in ([] if private else rows[-3:][::-1]):
@@ -99,8 +236,6 @@ def monitor(args, http, records, key, translate, deliver, minimum, seen, interva
             pending = [row for row in rows if row["id"] not in known_ids]
         else:
             pending = state.unseen(record, rows)
-            if username:
-                pending = [t for t in pending if int(t["id"]) > floor]
         if args.send_latest:
             pending = [t for t in pending if allowed(t)][-1:]
         elif not interval and not pending and not cursor and "cursor" not in record:
@@ -125,25 +260,18 @@ def monitor(args, http, records, key, translate, deliver, minimum, seen, interva
         if allowed(tweet) and identity not in seen:
             if count >= args.max_per_list:
                 return  # Keep the old time window until this page is drained.
-            original = content(tweet)
-            result = translate(original)
-            if result["fallback"] or translator.LEVELS.index(result["importance"]) >= minimum:
-                message = notifier.notification(tweet, result, tz, original=original, style=args.style)
-                if args.dry_run:
-                    if not private:
-                        print(notifier.render(message))
-                elif not deliver(message):
-                    # A fresh baseline would otherwise hide this failed --send-latest item.
-                    if first:
-                        if url:
-                            record["sent_ids"].remove(tid)
-                        else:
-                            record["baseline_id"] = str(int(tid) - 1)
-                            record["last_seen_id"] = record["baseline_id"]
-                            if tweet.get("createdAt"):
-                                record["scan_since"] = min(start, fetcher.timestamp(tweet))
-                        persist()
-                    raise notifier.DeliveryError("所有推送渠道均失败")
+            if not process_post(args, tweet, translate, deliver, minimum, tz, private):
+                # A fresh baseline would otherwise hide this failed --send-latest item.
+                if first:
+                    if url:
+                        record["sent_ids"].remove(tid)
+                    else:
+                        record["baseline_id"] = str(int(tid) - 1)
+                        record["last_seen_id"] = record["baseline_id"]
+                        if tweet.get("createdAt"):
+                            record["scan_since"] = min(start, fetcher.timestamp(tweet))
+                    persist()
+                raise notifier.DeliveryError("所有推送渠道均失败")
             count += 1
             if identity:
                 seen.add(identity)
@@ -163,8 +291,6 @@ def monitor(args, http, records, key, translate, deliver, minimum, seen, interva
         record.setdefault("scan_started", start)
     else:
         # Advance only after all pages and deliveries have completed.
-        if username and not args.send_latest:
-            record["scan_floor"] = record["last_seen_id"]
         record.pop("cursor", None)
         scan_start = record.pop("scan_started", start)
         record.pop("scan_since", None)
@@ -176,13 +302,13 @@ def monitor(args, http, records, key, translate, deliver, minimum, seen, interva
 
 def configured_sources(args):
     ids = list(dict.fromkeys(setting("X_LIST_IDS").replace(",", " ").split()))
-    users = {}
+    users = []
     for value in setting("X_USERNAMES").split(","):
         name = value.strip().removeprefix("@").lower()
         if name:
             if not re.fullmatch(r"[a-z0-9_]{1,15}", name):
                 raise SystemExit("X_USERNAMES 格式错误")
-            users["user:" + state.rss_url_hash(name)] = name
+            users.append(name)
     feeds = {} if args.command == "test-x" else {
         rss_fetcher.source_key(url): url for url in feed_urls()
     }
@@ -193,7 +319,7 @@ def configured_sources(args):
         raise SystemExit("X_LIST_IDS 应为逗号分隔的数字 ID")
     if ids or users:
         required("TWITTERAPI_IO_KEY")
-    return ids, users, feeds
+    return ids, list(dict.fromkeys(users)), feeds
 
 
 def execute(args, http, config, sources=None):
@@ -249,25 +375,25 @@ def execute(args, http, config, sources=None):
     records = {}
     if args.command == "run":
         records = state.load()
-    seen = {tid for key in [*ids, *users] for tid in records.get(key, {}).get("sent_ids", [])}
+    x_keys = ids + (["users"] if users else [])
+    seen = {tid for key in x_keys for tid in records.get(key, {}).get("sent_ids", [])}
     rss_seen = {h for key in feeds for h in records.get(key, {}).get("url_hashes", [])}
     failed = False
-    sources = ((key, f"{kind} #{index}")
-               for kind, keys in (("List", ids), ("User", users), ("RSS", feeds))
-               for index, key in enumerate(keys, 1))
-    for key, label in sources:
-        url = feeds.get(key)
-        known = rss_seen if url else seen
-        try:
-            monitor(args, http, records, key, translate, deliver,
-                    translator.LEVELS.index(threshold), known, interval, tz, url,
-                    username=users.get(key), private=bool(users))
-            print(f"{label} 检查完成")
-        except Exception as exc:
-            # HTTP exceptions can include the bot token in the URL.
-            status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else ""
-            print(f"{label} 失败 ({type(exc).__name__} {status})", file=sys.stderr)
-            failed = True
+    minimum = translator.LEVELS.index(threshold)
+    for kind, keys in (("List", ids), ("RSS", feeds)):
+        for index, key in enumerate(keys, 1):
+            label = f"{kind} #{index}"
+            url = feeds.get(key)
+            try:
+                monitor(args, http, records, key, translate, deliver, minimum,
+                        rss_seen if url else seen, interval, tz, url, private=bool(users))
+                print(f"{label} 检查完成")
+            except Exception as exc:
+                report_failure(label, exc)
+                failed = True
+    if users:
+        failed |= monitor_users(args, http, records, users, translate, deliver,
+                                minimum, seen, interval, tz)
     return int(failed)
 
 

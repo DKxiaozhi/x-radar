@@ -52,3 +52,12 @@ def remember_rss(record, tid, current_ids):
 
 def rss_url_hash(url):
     return hashlib.sha256(url.encode()).hexdigest()[:24] if url else None
+
+
+def search_layout(batches, replies, retweets):
+    encoded = json.dumps([batches, replies, retweets]).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def remember_users(record, ids):
+    record["sent_ids"] = list(dict.fromkeys([*record["sent_ids"], *ids]))[-1000:]
