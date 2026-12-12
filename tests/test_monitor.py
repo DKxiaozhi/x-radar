@@ -166,8 +166,9 @@ def test_checks(system):
 
 def test_workflow():
     data = yaml.safe_load(Path(".github/workflows/monitor.yml").read_text(encoding="utf-8"))
-    assert data["on"]["schedule"] == [{"cron": "*/5 * * * *"}]
-    assert data["on"]["workflow_dispatch"]["inputs"]["send_latest"]["type"] == "boolean"
+    triggers = data.get("on", data.get(True))
+    assert triggers["schedule"] == [{"cron": "*/5 * * * *"}]
+    assert triggers["workflow_dispatch"]["inputs"]["send_latest"]["type"] == "boolean"
 
 
 def test_resume_cursor(system, monkeypatch):

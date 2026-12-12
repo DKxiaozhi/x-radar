@@ -133,7 +133,7 @@ def test_no_sources(source, monkeypatch):
 def test_workflows():
     workflows = Path(".github/workflows")
     ci = yaml.safe_load((workflows / "ci.yml").read_text(encoding="utf-8"))
-    assert set(ci["on"]) == {"push", "pull_request"}
+    assert set(ci.get("on", ci.get(True))) == {"push", "pull_request"}
     assert ci["jobs"]["test"]["steps"][-1]["run"] == "uv run pytest -q"
     monitor = yaml.safe_load((workflows / "monitor.yml").read_text(encoding="utf-8"))
     poll = next(s for s in monitor["jobs"]["monitor"]["steps"] if s.get("id") == "poll")
