@@ -615,3 +615,33 @@ def test_search_invalid_metadata(users, first, args):
     del users.rows[4]["createdAt"]
     assert cli.main(["run", *args]) == 0
     assert len(users.sent) == 1 and "/3" in users.sent[0]
+
+
+def test_search_long_poll_interval_pushes_across_cycles(users, monkeypatch, capsys):
+    monkeypatch.setenv("POLL_INTERVAL_MINUTES", "420")
+    users.rows = [dated(1, 9000)]
+    assert cli.main(["run"]) == 0 and not users.sent
+
+    # Before 420 minutes, throttled without triggering baseline reset.
+    users.clock.return_value = 10000 + 419 * 60
+    users.rows = [dated(2, 10000 + 400 * 60)]
+    assert cli.main(["run"]) == 0 and not users.sent
+    assert "已跳过" not in capsys.readouterr().out
+
+    # At 420 minutes (7h > 6h, <= 2 * 420m), delivers new post normally.
+    users.clock.return_value = 10000 + 420 * 60
+    assert cli.main(["run"]) == 0
+    assert len(users.sent) == 1 and "/2" in users.sent[0]
+
+    # Second 420-minute cycle also delivers normally.
+    users.clock.return_value = 10000 + 840 * 60
+    users.rows = [dated(3, 10000 + 800 * 60)]
+    assert cli.main(["run"]) == 0
+    assert len(users.sent) == 2 and "/3" in users.sent[1]
+
+    # Beyond 2 * 420 minutes (841 minutes), rebuilds baseline cleanly.
+    users.clock.return_value = 10000 + 1681 * 60
+    users.rows = [dated(4, 10000 + 1600 * 60)]
+    assert cli.main(["run"]) == 0 and len(users.sent) == 2
+    assert "已跳过约 14 小时" in capsys.readouterr().out
+    assert state.load()["users"]["baseline_id"] == "4"

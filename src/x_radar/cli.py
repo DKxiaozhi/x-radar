@@ -79,10 +79,10 @@ MAX_SEARCH_LOOKBACK = 6 * 3600
 MAX_USER_SENT_IDS = 5000
 
 
-def prepare_search(records, users, start):
+def prepare_search(records, users, start, interval=0):
     record = records.setdefault("users", {})
     anchor = record.get("scan_since", record.get("last_checked_ts", start))
-    expired = start - anchor > MAX_SEARCH_LOOKBACK
+    expired = start - anchor > max(MAX_SEARCH_LOOKBACK, 2 * interval)
     if expired:
         print(f"已跳过约 {round((start - anchor) / 3600)} 小时")
     first_seen = record.get("first_seen", {})
@@ -419,7 +419,9 @@ def execute(args, http, config, sources=None):
         records = state.load()
     start = int(time.time())
     if users:
-        prepare_search(records, users, start)
+        minutes = setting("POLL_INTERVAL_MINUTES", "0")
+        lookback_interval = interval or (int(minutes) * 60 if minutes.isdecimal() else 0)
+        prepare_search(records, users, start, lookback_interval)
     elif records.get("users", {}).get("first_seen") and not args.dry_run:
         records["users"]["first_seen"] = {}
         records["users"].pop("layout", None)
