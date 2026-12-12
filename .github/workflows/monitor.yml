@@ -13,7 +13,7 @@ name: X Radar
         default: false
 
 permissions:
-  contents: write
+  contents: read
 concurrency:
   group: x-radar
   cancel-in-progress: false
@@ -31,10 +31,21 @@ jobs:
           enable-cache: true
           cache-dependency-glob: pyproject.toml
       - run: uv sync
+      - uses: actions/cache/restore@v5
+        with:
+          path: data/state.json
+          key: x-radar-state-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            x-radar-state-
+      - name: Unlock progress
+        env:
+          TWITTERAPI_IO_KEY: ${{ secrets.TWITTERAPI_IO_KEY }}
+        run: uv run --with cryptography python -m x_radar.cache restore
       - name: Monitor sources
         id: poll
         env:
           TWITTERAPI_IO_KEY: ${{ secrets.TWITTERAPI_IO_KEY }}
+          X_USERNAMES: ${{ secrets.X_USERNAMES }}
           X_LIST_IDS: ${{ secrets.X_LIST_IDS }}
           RSS_FEED_URLS: ${{ vars.RSS_FEED_URLS || secrets.RSS_FEED_URLS }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -70,13 +81,14 @@ jobs:
           args=()
           if [[ "$SEND_LATEST" == "true" ]]; then args+=(--send-latest); fi
           uv run x-radar run "${args[@]}"
-      - name: Persist completed work
-        if: always() && steps.poll.outcome != 'skipped'
-        run: |
-          if [[ -n "$(git status --porcelain data/state.json)" ]]; then
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add data/state.json
-            git commit -m "chore: update monitor state [skip ci]"
-            git push
-          fi
+      - name: Protect progress
+        id: protect
+        if: always() && steps.poll.outcome != 'skipped' && hashFiles('data/state.json') != ''
+        env:
+          TWITTERAPI_IO_KEY: ${{ secrets.TWITTERAPI_IO_KEY }}
+        run: uv run --with cryptography python -m x_radar.cache save
+      - uses: actions/cache/save@v5
+        if: always() && steps.protect.outcome == 'success'
+        with:
+          path: data/state.json
+          key: x-radar-state-${{ github.run_id }}-${{ github.run_attempt }}
