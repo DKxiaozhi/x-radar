@@ -63,6 +63,7 @@ jobs:
           INCLUDE_RETWEETS: ${{ vars.INCLUDE_RETWEETS }}
           POLL_INTERVAL_MINUTES: ${{ vars.POLL_INTERVAL_MINUTES }}
           DISPLAY_TIMEZONE: ${{ vars.DISPLAY_TIMEZONE }}
+          MESSAGE_STYLE: ${{ vars.MESSAGE_STYLE }}
           QUIET_HOURS: ${{ vars.QUIET_HOURS }}
           SEND_LATEST: ${{ inputs.send_latest }}
         run: |

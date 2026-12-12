@@ -12,6 +12,7 @@ import httpx
 from dotenv import load_dotenv
 
 from . import fetcher, notifier, rss_fetcher, state, translator
+from .notifier import content
 
 
 def setting(name, default=""):
@@ -52,14 +53,6 @@ def quiet_now(hours, now):
     if start > end:
         return current >= start or current < end
     return start <= current < end
-
-
-def content(tweet):
-    text = tweet["text"]
-    quoted = tweet.get("quoted_tweet")
-    if quoted and quoted.get("text"):
-        text += "\n\n引用：" + quoted["text"]
-    return text
 
 
 def monitor(args, http, records, key, translate, deliver, minimum, seen, interval, tz, url=None):
@@ -124,9 +117,10 @@ def monitor(args, http, records, key, translate, deliver, minimum, seen, interva
         if allowed(tweet) and identity not in seen:
             if count >= args.max_per_list:
                 return  # Keep the old time window until this page is drained.
-            result = translate(content(tweet))
+            original = content(tweet)
+            result = translate(original)
             if result["fallback"] or translator.LEVELS.index(result["importance"]) >= minimum:
-                message = notifier.notification(tweet, result, tz)
+                message = notifier.notification(tweet, result, tz, original=original, style=args.style)
                 if args.dry_run:
                     print(notifier.render(message))
                 elif not deliver(message):
@@ -212,7 +206,8 @@ def execute(args, http, config, sources=None):
                 author="X Radar", handle="", importance="medium", tag="推送测试",
                 summary="中文推送正常。", translation="✅ 这是一条来自 X Radar 的测试消息。",
                 created_at_formatted=datetime.now(display_timezone()).strftime("%Y-%m-%d %H:%M %Z"),
-                url="", source_type="x_list",
+                url="", source_type="x_list", style=args.style,
+                original="✅ This is a test message from X Radar.",
             )
             return int(not notifier.broadcast(channels, message, verbose=True))
 
@@ -283,7 +278,11 @@ def main(argv=None):
     run.add_argument("--dry-run", action="store_true", help="只预览，不推送、不写状态")
     run.add_argument("--send-latest", action="store_true", help="仅检查最新一条未处理的可推送帖")
     run.add_argument("--max-per-list", type=int, default=60, help="每个源本轮最多分析条数")
-    for service in ("notify", "telegram", "llm", "gemini", "x"):
+    notify = commands.add_parser("test-notify", help="测试 notify")
+    for command in (run, notify):
+        command.add_argument("--style", type=str.lower, choices=notifier.STYLES,
+                             help="覆盖 MESSAGE_STYLE")
+    for service in ("telegram", "llm", "gemini", "x"):
         commands.add_parser("test-" + service, help="测试 " + service)
     rss = commands.add_parser("test-rss", help="预览 RSS / Atom 最新三条")
     rss.add_argument("--url", help="临时测试单个订阅地址")
@@ -291,6 +290,8 @@ def main(argv=None):
     if getattr(args, "max_per_list", 1) < 1:
         parser.error("--max-per-list 必须大于零")
     load_dotenv(".env")
+    if args.command in ("run", "test-notify") and not args.style:
+        args.style = notifier.message_style()
     try:
         if args.command == "test-rss":
             return preview_rss(args.url)

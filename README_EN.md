@@ -48,6 +48,7 @@ Use X Lists, RSS or both. With both enabled, posts and blog articles arrive as s
 | Variable | `MIN_IMPORTANCE` | AI threshold, default `low`. Also accepts `medium` or `high` |
 | Variable | `POLL_INTERVAL_MINUTES` | Minimum minutes between checks per source, default `0` (off) |
 | Variable | `QUIET_HOURS`, `DISPLAY_TIMEZONE` | Example `23:30-08:00`, default zone `Asia/Shanghai` |
+| Variable | `MESSAGE_STYLE` | `default` (standard) / `brief` / `bilingual` |
 
 > GitHub Actions is free on standard hosted runners for public repos. Keep Secrets private.
 

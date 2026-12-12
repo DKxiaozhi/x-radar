@@ -74,7 +74,7 @@ def test_rss_run(source, capsys):
     assert cli.main(["run"]) == cli.main(["run"]) == 0
     source.send.assert_called_once()
     card = source.send.call_args.args[-1]
-    assert card.count("原帖直推") == 1 and "一句话" not in card
+    assert card.count("原帖直推") == 1 and "💡" not in card
     assert "Example" in card and "(@)" not in card
     assert "2024-01-03 10:00 UTC" in card
     assert f'<a href="{URL}/3">查看原文</a>' in card

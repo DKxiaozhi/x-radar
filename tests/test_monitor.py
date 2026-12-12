@@ -83,7 +83,7 @@ def test_fallback(bad):
 
 def test_card():
     msg = notifier.card(tweet(123), RESULT | dict(translation="🟡<&>" * 5000))
-    assert "💡 <b>一句话：</b>摘要" in msg
+    assert "💡 <b>摘要</b>" in msg
     assert notifier.size(msg) <= 4000
     assert "&lt;A&amp;B&gt;" in msg and "&lt;&amp;&gt;" in msg
     assert 'href="https://x.com/alice/status/123"' in msg

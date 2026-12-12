@@ -1,6 +1,8 @@
 import base64
 import hashlib
 import hmac
+import logging
+import os
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -12,6 +14,7 @@ from urllib.parse import quote, urlencode, urlsplit
 
 from .fetcher import timestamp
 
+STYLES = ("default", "brief", "bilingual")
 ICONS = {"high": "🔴", "medium": "🟡", "low": "⚪"}
 TEMPLATES = {"high": "red", "medium": "orange", "low": "grey"}
 COLORS = {"high": 0xE53935, "medium": 0xFB8C00, "low": 0x90A4AE}
@@ -30,20 +33,43 @@ class Notification:
     created_at_formatted: str
     url: str
     source_type: str
+    original: str = ""
+    style: str = "default"
+
+    @property
+    def brief(self):
+        summary = self.summary.strip()
+        if summary and summary != self.tag:
+            return summary
+        return self.translation.strip().partition("\n")[0][:80].strip()
+
+    @property
+    def parallel_text(self):
+        if self.style == "bilingual" and self.original != self.translation:
+            return self.original
+        return ""
 
     @property
     def title(self):
         return f"{ICONS[self.importance]} [{self.tag}] {self.author}"
 
     @property
-    def description(self):
+    def translated_text(self):
         parts = []
         if self.handle:
             parts.append(f"@{self.handle}")
         if self.summary and self.summary != self.tag:
-            parts.append(f"💡 一句话：{self.summary}")
+            parts.append(f"💡 {self.summary}")
         parts.append(self.translation)
         return "\n\n".join(parts)
+
+    @property
+    def description(self):
+        if self.style == "brief":
+            return self.brief
+        if self.parallel_text:
+            return self.translated_text + "\n\n---\n\n" + self.parallel_text
+        return self.translated_text
 
     @property
     def body(self):
@@ -67,7 +93,23 @@ def fit(text, budget):
     return "".join(parts) + "…"
 
 
-def notification(tweet, result, tz=DEFAULT_TZ):
+def content(tweet):
+    text = tweet["text"]
+    quoted = tweet.get("quoted_tweet")
+    if quoted and quoted.get("text"):
+        text += "\n\n引用：" + quoted["text"]
+    return text
+
+
+def message_style():
+    style = os.getenv("MESSAGE_STYLE", "").strip().lower() or "default"
+    if style not in STYLES:
+        logging.warning("MESSAGE_STYLE %r 无效，回退到 default", style)
+        return "default"
+    return style
+
+
+def notification(tweet, result, tz=DEFAULT_TZ, *, original=None, style=None):
     author = tweet["author"]
     handle = author.get("userName") or ""
     rss = tweet.get("source") == "rss"
@@ -80,6 +122,7 @@ def notification(tweet, result, tz=DEFAULT_TZ):
     date = (datetime.fromtimestamp(timestamp(tweet), tz).strftime("%Y-%m-%d %H:%M %Z")
             if tweet.get("createdAt") else "时间未知")
     return Notification(
+        original=content(tweet) if original is None else original, style=style or message_style(),
         author=author.get("name") or handle, handle=handle, importance=result["importance"],
         tag=result["tag"], summary=result["summary"], translation=result["translation"],
         created_at_formatted=date, url=url, source_type="rss" if rss else "x_list",
@@ -91,18 +134,28 @@ def card(tweet, result, tz=DEFAULT_TZ):
 
 
 def render(msg):
+    title = f"{ICONS[msg.importance]} <b>[{fit(msg.tag, 80)}] {fit(msg.author, 180)}"
     suffix = f" (@{fit(msg.handle, 80)})" if msg.handle else ""
-    header = (
-        f'{ICONS[msg.importance]} <b>[{fit(msg.tag, 80)}] '
-        f'{fit(msg.author, 180)}{suffix}</b>\n\n'
-    )
+    header = f"{title}{suffix}</b>\n\n"
     if msg.summary != msg.tag:
-        header += f'💡 <b>一句话：</b>{fit(msg.summary, 250)}\n\n'
+        header += f'💡 <b>{fit(msg.summary, 250)}</b>\n\n'
     footer = f"\n\n🕒 {msg.created_at_formatted}"
     if msg.url:
         label = "查看原文" if msg.source_type == "rss" else "查看原帖"
         footer += f' · <a href="{escape(msg.url)}">{label}</a>'
-    return header + fit(msg.translation, 4000 - size(header + footer)) + footer
+    if msg.style == "brief":
+        return f"{title}</b>：{fit(msg.brief, 250)}{footer[1:]}"
+    budget = 4000 - size(header + footer)
+    if not msg.parallel_text:
+        return header + fit(msg.translation, budget) + footer
+
+    opening, closing = "\n\n<blockquote>", "</blockquote>"
+    budget -= size(opening + closing)
+    # Reserve space for both languages when both texts are long.
+    reserve = min(size(escape(msg.parallel_text)), budget // 2)
+    translation = fit(msg.translation, budget - reserve)
+    original = fit(msg.parallel_text, budget - size(translation))
+    return header + translation + opening + original + closing + footer
 
 
 class DeliveryError(RuntimeError):
@@ -181,8 +234,20 @@ def discord(client, url, msg):
         raise DeliveryError(f"HTTP {response.status_code}")
 
 
+def shorten(text, limit):
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
 def bark(client, url, msg):
-    payload = {"title": msg.title, "body": msg.body, "group": "X Radar",
+    body = msg.brief if msg.style == "brief" else msg.body
+    if msg.parallel_text:
+        footer = f"\n\n🕒 {msg.created_at_formatted}"
+        separator = "\n\n---\n\n"
+        translated = msg.translated_text
+        budget = 1000 - len(footer + separator)
+        translated = shorten(translated, budget - min(len(msg.original), budget // 2))
+        body = translated + separator + shorten(msg.original, budget - len(translated)) + footer
+    payload = {"title": msg.title, "body": body, "group": "X Radar",
                "level": LEVELS[msg.importance]}
     if msg.url:
         payload["url"] = msg.url
@@ -195,6 +260,8 @@ def custom(client, url, msg):
         "author": msg.author, "handle": msg.handle, "summary": msg.summary,
         "translation": msg.translation, "url": msg.url, "published_at": msg.created_at_formatted,
     }
+    if msg.style != "default":
+        payload.update(style=msg.style, original=msg.original)
     check_http(client.post(url, json=payload))
 
 

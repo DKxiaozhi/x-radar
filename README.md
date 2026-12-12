@@ -48,6 +48,7 @@ X 列表与 RSS 可任选或混用。两者同时启用时，推文与博客文�
 | Variable | `MIN_IMPORTANCE` | AI 推送阈值，默认 `low`，可选 `medium` 或 `high` |
 | Variable | `POLL_INTERVAL_MINUTES` | 每个源的最短检查间隔，默认 `0` 不限 |
 | Variable | `QUIET_HOURS`、`DISPLAY_TIMEZONE` | 如 `23:30-08:00`，默认时区 `Asia/Shanghai` |
+| Variable | `MESSAGE_STYLE` | `default` 标准（默认） / `brief` 快讯 / `bilingual` 双语 |
 
 > GitHub 公开仓库使用标准托管运行器运行 Actions 免费，请勿泄露 Secrets。
 

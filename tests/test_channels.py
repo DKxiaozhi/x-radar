@@ -18,7 +18,7 @@ MSG = notifier.Notification(
     url="https://example.org/news?a=1&b=2", source_type="x_list",
 )
 TITLE = "🔴 [发布] 作者"
-DESCRIPTION = "@alice\n\n💡 一句话：摘要\n\n正文 & 内容"
+DESCRIPTION = "@alice\n\n💡 摘要\n\n正文 & 内容"
 BODY = DESCRIPTION + "\n\n🕒 2026-12-12 12:00 CST"
 
 
@@ -255,3 +255,77 @@ def test_failed_first_latest_retries_on_normal_run(three_channels, monkeypatch, 
     assert record["sent_ids"] == (["entry"] if rss else ["100"])
     requests.clear()
     assert cli.main(["run"]) == 0 and not requests
+
+
+@pytest.mark.parametrize("style", ["default", "brief", "bilingual"])
+def test_styles(style):
+    msg = replace(MSG, original="News & <update>", style=style)
+    telegram = notifier.render(msg)
+    desc = DESCRIPTION
+    if style == "brief":
+        desc = "摘要"
+        assert telegram.startswith("🔴 <b>[发布] 作者</b>：摘要\n🕒 ")
+        assert "正文" not in telegram
+    else:
+        assert telegram.startswith("🔴 <b>[发布] 作者 (@alice)</b>\n\n💡 <b>摘要</b>")
+        assert "正文 &amp; 内容" in telegram
+        if style == "bilingual":
+            desc += "\n\n---\n\n" + msg.original
+            assert "<blockquote>News &amp; &lt;update&gt;</blockquote>" in telegram
+        else:
+            assert "News" not in telegram
+    assert telegram.endswith('查看原帖</a>')
+    body = desc + "\n\n🕒 " + msg.created_at_formatted
+    elements = post(notifier.feishu, "", msg, reply={"code": 0})["card"]["elements"]
+    assert elements[0]["content"] == body and elements[1]["actions"][0]["url"] == msg.url
+    ding = post(notifier.dingtalk, "", msg, reply={"errcode": 0})["markdown"]
+    assert ding["text"] == f"### {TITLE}\n\n{body}\n\n[查看原文]({msg.url})"
+    assert post(notifier.discord, msg)["embeds"][0]["description"] == desc
+    bark = post(notifier.bark, msg, reply={"code": 200})
+    assert bark["body"] == (desc if style == "brief" else body)
+    webhook = post(notifier.custom, msg)
+    assert webhook["translation"] == MSG.translation
+    if style != "default":
+        assert webhook["style"] == style and webhook["original"] == msg.original
+
+
+@pytest.mark.parametrize("summary", ["", MSG.tag])
+def test_brief_fallback(summary):
+    msg = replace(MSG, style="brief", summary=summary, translation="首行\n下文")
+    assert msg.description == "首行"
+    assert replace(msg, translation="文" * 100).description == "文" * 80
+
+
+def test_bilingual_duplicate_and_limits():
+    from xml.etree import ElementTree
+
+    msg = replace(MSG, style="bilingual", original=MSG.translation)
+    assert notifier.render(msg) == notifier.render(MSG)
+    assert msg.body == BODY
+    assert post(notifier.bark, msg, reply={"code": 200})["body"] == BODY
+    long = replace(msg, original="<&🔴" * 5000, translation="文" * 5000)
+    html = notifier.render(long)
+    assert notifier.size(html) <= 4000
+    root = ElementTree.fromstring(f"<root>{html}</root>")
+    assert root.find("blockquote").text.endswith("…")
+    assert root.find("a").get("href") == MSG.url
+    body = post(notifier.bark, long, reply={"code": 200})["body"]
+    assert len(body) <= 1000 and "---\n\n<&🔴" in body
+
+
+def test_message_style(monkeypatch, caplog):
+    monkeypatch.setenv("MESSAGE_STYLE", " BiLingual ")
+    assert notifier.message_style() == "bilingual"
+    monkeypatch.setenv("MESSAGE_STYLE", "oops")
+    assert notifier.message_style() == "default"
+    assert "MESSAGE_STYLE" in caplog.text
+
+
+@pytest.mark.parametrize("command", [["test-notify"], ["run", "--send-latest"]])
+@pytest.mark.parametrize("options,expected", [([], "brief"), (["--style", "bilingual"], "bilingual")])
+def test_cli_style(three_channels, monkeypatch, command, options, expected):
+    requests, _ = three_channels
+    monkeypatch.setenv("MESSAGE_STYLE", "BRIEF")
+    assert cli.main(command + options) == 0
+    assert requests["custom"]["style"] == expected
+    assert requests["custom"]["original"]
