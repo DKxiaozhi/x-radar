@@ -57,6 +57,7 @@ Search indexing has slight latency and may rarely miss a post. Progress older th
 > Actions caches progress outside Git and encrypts it when an X API key is set. After cache loss or key rotation, scheduled runs rebuild the baseline without sending old posts. Public repo logs are visible to everyone. X sources appear by number only.
 >
 > After 60 days without repository activity (such as commits), GitHub pauses scheduled runs in public repos. Watch for the GitHub reminder email and re-enable the workflow under **Actions**.
+> If scheduled runs are delayed or skipped, [use Cloudflare Workers to trigger X Radar every 5 minutes](cloudflare-worker/README.md).
 
 ## Local testing
 

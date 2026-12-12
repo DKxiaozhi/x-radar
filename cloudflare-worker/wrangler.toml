@@ -1,0 +1,12 @@
+name = "x-radar-trigger"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+
+[triggers]
+crons = ["*/5 * * * *"]
+
+[vars]
+GITHUB_OWNER = "YOUR_GITHUB_USERNAME"
+GITHUB_REPO = "x-radar"
+GITHUB_WORKFLOW = "monitor.yml"
+GITHUB_REF = "main"
