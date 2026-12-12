@@ -1,0 +1,27 @@
+[project]
+name = "x-radar"
+version = "0.1.0"
+description = "Monitor public X Lists, optionally translate and rank new posts, and send Telegram alerts."
+readme = "README.md"
+license = { text = "MIT" }
+keywords = ["x", "twitter", "monitoring", "gemini", "telegram", "github-actions"]
+requires-python = ">=3.12"
+dependencies = [
+    "google-genai>=3.8.0",
+    "httpx[socks]>=0.28",
+    "python-dotenv>=1",
+    "tzdata>=2024.1; sys_platform == 'win32'",
+]
+
+[project.scripts]
+x-radar = "x_radar.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8", "pyyaml>=6"]
+
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]

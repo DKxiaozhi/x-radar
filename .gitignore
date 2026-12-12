@@ -1,0 +1,10 @@
+.env
+.env.*
+!.env.example
+.venv/
+.uv-cache/
+.python/
+__pycache__/
+.pytest_cache/
+*.egg-info/
+data/*.tmp
