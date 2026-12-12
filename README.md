@@ -4,7 +4,7 @@
 
 [![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-16803C)](LICENSE)
-[![GitHub Actions](https://img.shields.io/badge/GitHub_Actions-5_min-2088FF?logo=githubactions&logoColor=white)](.github/workflows/monitor.yml)
+[![Cloudflare Worker](https://img.shields.io/badge/Cloudflare_Worker-5_min-F38020?logo=cloudflare&logoColor=white)](cloudflare-worker/README.md)
 ![LLM](https://img.shields.io/badge/LLM-Gemini%20%7C%20OpenAI%20%7C%20Claude%20%7C%20Compatible-7654D1)
 
 监控 X 账号、公开列表和 RSS / Atom，通过 Telegram / 飞书 / 钉钉 / Discord / Bark / Webhook 并行推送原文或 AI 译文与摘要。
@@ -22,13 +22,14 @@ flowchart LR
 - 跨账号和列表按推文 ID 去重，跨订阅源按文章 URL 去重。
 - 按重要度筛选 AI 摘要，支持自定义译文语言。
 - 多渠道并行发送，任一成功即记为已送达，全部失败时保留进度以便重试。
-- 默认每 5 分钟检查一次，首次定时运行跳过历史内容。
+- 默认每 5 分钟检查一次，首次运行跳过历史内容。
 
-## 快速开始（3 步）
+## 快速开始（4 步）
 
 1. 推荐用 Secret `X_USERNAMES`，例如 `@NASA, OpenAI`。公开列表成员任何人可见，被加入者可能收到通知，介意请用用户名。
 2. Fork 仓库，启用 Actions，在 **Settings → Secrets and variables → Actions** 按下表配置。
-3. 打开 **Actions → X Radar → Run workflow**，勾选 `send_latest`，在所选渠道查看最新未处理内容。
+3. 按 [Cloudflare Worker 配置说明](cloudflare-worker/README.md) 部署触发器，并设置 GitHub fine-grained PAT。
+4. 打开 **Actions → X Radar → Run workflow**，勾选 `send_latest`，在所选渠道查看最新未处理内容。
 
 ## 配置一览
 
@@ -56,8 +57,7 @@ flowchart LR
 
 > 进度存入 Actions 缓存，不提交仓库。配置 X 接口密钥时加密保存。缓存丢失或换密钥后，定时任务只重建基线，不推历史。公开仓库的运行日志人人可见，X 源只显示编号。
 >
-> 公开仓库连续 60 天没有提交等仓库活动，GitHub 会暂停定时任务。留意 GitHub 提醒邮件，在 **Actions** 页面重新启用即可。
-> 定时任务延迟或漏跑？可用 [Cloudflare Workers 每 5 分钟触发一次](cloudflare-worker/README.md)。
+> 定时触发唯一由 [Cloudflare Worker 每 5 分钟执行](cloudflare-worker/README.md)。GitHub fine-grained PAT 到期后 Worker 会停止触发，需要重新生成并更新 Cloudflare 中的 `GITHUB_PAT`。
 
 ## 本地测试
 

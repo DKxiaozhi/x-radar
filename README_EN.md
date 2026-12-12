@@ -4,7 +4,7 @@
 
 [![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-16803C)](LICENSE)
-[![GitHub Actions](https://img.shields.io/badge/GitHub_Actions-5_min-2088FF?logo=githubactions&logoColor=white)](.github/workflows/monitor.yml)
+[![Cloudflare Worker](https://img.shields.io/badge/Cloudflare_Worker-5_min-F38020?logo=cloudflare&logoColor=white)](cloudflare-worker/README.md)
 ![LLM](https://img.shields.io/badge/LLM-Gemini%20%7C%20OpenAI%20%7C%20Claude%20%7C%20Compatible-7654D1)
 
 Monitor X accounts, public lists and RSS / Atom feeds via Telegram / Feishu (Lark) / DingTalk / Discord / Bark / Webhook with optional AI translation and summaries.
@@ -22,13 +22,14 @@ flowchart LR
 - Deduplicate posts by ID across accounts and lists and articles by URL across feeds.
 - Filter AI summaries by importance and choose a translation language.
 - Send in parallel. One successful delivery marks the item as sent. If all fail, it stays pending.
-- Check every 5 minutes by default and skip existing items on the first scheduled run.
+- Check every 5 minutes by default and skip existing items on the first run.
 
-## Quick start in 3 steps
+## Quick start in 4 steps
 
 1. Set the `X_USERNAMES` Secret (recommended), e.g. `@NASA, OpenAI`. Anyone can see public list members, and X may notify people you add. Use usernames for privacy.
 2. Fork the repo, enable Actions and configure **Settings → Secrets and variables → Actions** using the table below.
-3. Open **Actions → X Radar → Run workflow**, check `send_latest` and look for the latest unseen items in your chosen channels.
+3. Deploy the trigger using the [Cloudflare Worker setup guide](cloudflare-worker/README.md) and configure a GitHub fine-grained PAT.
+4. Open **Actions → X Radar → Run workflow**, check `send_latest` and look for the latest unseen items in your chosen channels.
 
 ## Configuration
 
@@ -56,8 +57,7 @@ Search indexing has slight latency and may rarely miss a post. Progress older th
 
 > Actions caches progress outside Git and encrypts it when an X API key is set. After cache loss or key rotation, scheduled runs rebuild the baseline without sending old posts. Public repo logs are visible to everyone. X sources appear by number only.
 >
-> After 60 days without repository activity (such as commits), GitHub pauses scheduled runs in public repos. Watch for the GitHub reminder email and re-enable the workflow under **Actions**.
-> If scheduled runs are delayed or skipped, [use Cloudflare Workers to trigger X Radar every 5 minutes](cloudflare-worker/README.md).
+> The only scheduled trigger is the [Cloudflare Worker, running every 5 minutes](cloudflare-worker/README.md). When the GitHub fine-grained PAT expires, the Worker stops triggering; generate a new token and update `GITHUB_PAT` in Cloudflare.
 
 ## Local testing
 
