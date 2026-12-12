@@ -50,6 +50,7 @@ Search indexing has slight latency and may rarely miss a post. Progress older th
 | Variable | `TARGET_LANGUAGE` | Translation language, default `简体中文` (Simplified Chinese) |
 | Variable | `MIN_IMPORTANCE` | AI threshold, default `low`. Also accepts `medium` or `high` |
 | Variable | `POLL_INTERVAL_MINUTES` | Minimum minutes between checks per source, default `0` (off) |
+| Variable | `TWITTERAPI_MIN_INTERVAL_SECONDS` | Minimum seconds between TwitterAPI.io requests, default `5` |
 | Variable | `QUIET_HOURS`, `DISPLAY_TIMEZONE` | Example `23:30-08:00`, default zone `Asia/Shanghai` |
 | Variable | `MESSAGE_STYLE` | `default` (standard) / `brief` / `bilingual` |
 
