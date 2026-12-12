@@ -32,7 +32,7 @@ test("dispatches monitor.yml on main and accepts 204", async (t) => {
   });
   assert.deepEqual(JSON.parse(options.body), { ref: "main" });
   assert.ok(options.signal instanceof AbortSignal);
-  assert.equal(options.redirect, "error");
+  assert.equal(options.redirect, "manual");
 });
 
 test("supports custom workflow and ref", async (t) => {
@@ -56,7 +56,7 @@ test("rejects missing settings and unsafe paths before sending", async (t) => {
   assert.equal(transport.mock.callCount(), 0);
 });
 
-for (const status of [401, 403, 500]) {
+for (const status of [302, 401, 403, 500]) {
   test(`HTTP ${status} exposes only status`, async () => {
     const transport = () => new Response(env.GITHUB_PAT, { status });
     await assert.rejects(triggerWorkflow(env, transport), { message: `HTTP ${status}` });
@@ -64,8 +64,10 @@ for (const status of [401, 403, 500]) {
 }
 
 test("redacts transport errors", async () => {
-  const transport = async () => { throw new Error(env.GITHUB_PAT); };
-  await assert.rejects(triggerWorkflow(env, transport), { message: "GitHub request failed" });
+  const transport = async () => { throw new TypeError(env.GITHUB_PAT); };
+  await assert.rejects(triggerWorkflow(env, transport), { message: "GitHub request failed (TypeError)" });
+  await assert.rejects(triggerWorkflow(env, transport), (error) =>
+    !error.message.includes(env.GITHUB_PAT));
 });
 
 test("scheduled registers dispatch with waitUntil", async (t) => {
