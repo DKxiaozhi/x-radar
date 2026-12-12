@@ -391,7 +391,7 @@ def users(system, monkeypatch):
 
 @pytest.fixture
 def batches(users, monkeypatch):
-    names = [f"private{i:08}" for i in range(22)]
+    names = ["alice"] + [f"private{i:08}" for i in range(22)]
     monkeypatch.setenv("X_USERNAMES", ",".join(names))
     users.real_search = fetcher.fetch_search
     users.search = Mock()
@@ -400,113 +400,54 @@ def batches(users, monkeypatch):
     assert cli.main(["run"]) == 0 and not users.sent
     record = state.load()["users"]
     assert record["last_checked_ts"] == 10000 and record["baseline_id"] == "2"
-    assert record["sent_ids"] == ["1", "2"] and set(record["sent_ts"]) == {"1", "2"}
+    assert record["sent_ids"] == ["1", "2"]
     for call in users.search.call_args_list:
         assert call.kwargs["since"] is None and call.kwargs["pages"] == 1
     users.clock.return_value += 900
     return users
 
 
-def test_search_partial_retry(batches, capsys):
-    def search(http, key, batch, **kwargs):
-        assert kwargs["since"] == 9700 and kwargs["pages"] == 3
-        if "private00000000" in batch:
-            return [tweet(3)], None
-        assert state.load()["users"]["sent_ids"] == ["1", "2", "3"]
-        raise httpx.ReadTimeout(fetcher.search_query(batch, 9700))
-
-    batches.search.side_effect = search
-    assert cli.main(["run"]) == 1
-    record = state.load()["users"]
-    assert record["last_checked_ts"] == record["scan_since"] == 10000
-    assert record["sent_ids"] == ["1", "2", "3"]
-    batches.clock.return_value += 300
-    batches.search.side_effect = [([tweet(3)], None), ([tweet(3), tweet(4)], None)]
-    assert cli.main(["run"]) == 0
-    assert len(batches.sent) == 2 and "/4" in batches.sent[-1]
-    record = state.load()["users"]
-    assert record["last_checked_ts"] == 11200 and not record["failures"]
-    assert record["sent_ids"] == ["1", "2", "3", "4"]
-    logs = capsys.readouterr()
-    assert "User batch #2 失败 (ReadTimeout" in logs.err
-    for secret in ("private", "alice", "from:", "since:", "filter:"):
-        assert secret not in logs.out + logs.err
-
-
-@pytest.mark.parametrize("cause", ["delivery", "limit", "cursor"])
+@pytest.mark.parametrize("cause", ["delivery", "limit", "cursor", "timeout"])
 def test_search_incomplete(batches, cause):
     batches.fail = cause == "delivery"
     rows = [tweet(3), tweet(4)]
-    batches.search.side_effect = [(rows, "more" if cause == "cursor" else None), ([], None)]
-    assert cli.main(["run", "--max-per-list", "1" if cause == "limit" else "60"]) == int(batches.fail)
+    second = httpx.ReadTimeout("from:alice") if cause == "timeout" else ([], None)
+    batches.search.side_effect = [(rows, "more" if cause == "cursor" else None), second]
+    limit = "1" if cause == "limit" else "60"
+    assert cli.main(["run", "--max-per-list", limit]) == int(cause in ("delivery", "timeout"))
     record = state.load()["users"]
     assert record["last_checked_ts"] == record["scan_since"] == 10000
-    assert len(batches.sent) == {"delivery": 0, "limit": 1, "cursor": 2}[cause]
-    if cause == "delivery":
-        batches.clock.return_value += 300
+    assert len(batches.sent) == {"delivery": 0, "limit": 1}.get(cause, 2)
+    batches.clock.return_value += 300
     batches.fail = False
-    batches.search.side_effect = [([tweet(5)] if cause == "cursor" else rows, None), ([], None)]
+    batches.search.side_effect = [(rows, None), ([tweet(4), tweet(5)], None)]
     assert cli.main(["run"]) == 0
     assert batches.search.call_args_list[-2].kwargs["cursor"] == ("more" if cause == "cursor" else None)
-    assert len(batches.sent) == (3 if cause == "cursor" else 2)
+    assert len(batches.sent) == 3 and state.load()["users"]["sent_ids"] == list("12345")
     assert state.load()["users"]["last_checked_ts"] == batches.clock.return_value
     assert "scan_since" not in state.load()["users"]
 
 
-def test_search_membership_change(users, monkeypatch):
-    queries = []
-
-    def handle(req):
-        query = req.url.params["query"]
-        queries.append(query)
-        rows = [tweet(1), tweet(2)] if len(queries) == 1 else [tweet(1), tweet(3)]
-        if "charlie" in query and " since:" not in query:
-            rows.append(tweet(10))
-        return httpx.Response(200, json={"tweets": rows, "has_next_page": False})
-
-    users.user_handler = handle
+def test_search_remove_and_rejoin(users, monkeypatch):
+    bob = state.rss_url_hash("bob")
     assert cli.main(["run"]) == 0
-    monkeypatch.setenv("X_USERNAMES", "alice,charlie")
+    records = state.load()
+    records["users"]["cursors"] = {"1": ["old", 9700, 10000]}
+    state.save(records)
     monkeypatch.setenv("POLL_INTERVAL_MINUTES", "15")
-    users.clock.return_value += 899
-    assert cli.main(["run"]) == 0 and len(queries) == 1
-    users.clock.return_value += 1
-    assert cli.main(["run"]) == 0
-    assert queries == [fetcher.search_query(["alice", "bob"]),
-                       fetcher.search_query(["alice", "charlie"], 9700)]
-    assert len(users.sent) == 1 and "/3" in users.sent[0]
-    assert state.load()["users"]["last_checked_ts"] == 10900
-
-
-def test_search_latest_retry(batches):
-    state.PATH.unlink()
-    batches.search.side_effect = [([tweet(9)], None), ([tweet(8), tweet(10, isReply=True)], None)] * 2
-    batches.fail = True
-    assert cli.main(["run", "--send-latest"]) == 1
-    record = state.load()["users"]
-    assert record["baseline_id"] == "8"
-    assert "9" not in record["sent_ids"] and "9" not in record["sent_ts"]
-    batches.fail = False
-    assert cli.main(["run", "--send-latest"]) == 0
-    assert len(batches.sent) == 1 and "/9" in batches.sent[0]
-    assert set(state.load()["users"]["sent_ids"]) == {"8", "9", "10"}
-
-
-def test_search_cursor_invalidated_on_edit(batches, monkeypatch):
-    batches.search.side_effect = [([], "more"), ([], None), ([tweet(3)], None)]
-    assert cli.main(["run"]) == 0
     monkeypatch.setenv("X_USERNAMES", "alice")
+    users.clock.return_value = 10899
     assert cli.main(["run"]) == 0
-    assert batches.search.call_args.kwargs["cursor"] is None
-    assert batches.search.call_args.kwargs["since"] == 9700
-    assert len(batches.sent) == 1
-
-
-def test_user_history_limit():
-    record = {"sent_ids": [], "sent_ts": {}}
-    state.remember_users(record, {str(i): i for i in range(1002)})
-    state.prune_users(record, 302)
-    assert record["sent_ids"] == list(map(str, range(2, 1002)))
+    assert bob not in state.load()["users"]["first_seen"]
+    assert "cursors" not in state.load()["users"]
+    monkeypatch.setenv("X_USERNAMES", "alice,bob")
+    users.clock.return_value = 10900
+    users.rows = [dated(3, 10899, "bob"), dated(4, 10300), dated(5, 10900, "BOB")]
+    assert cli.main(["run"]) == 0
+    assert users.params["query"] == fetcher.search_query(["alice", "bob"], 9700)
+    assert state.load()["users"]["first_seen"][bob] == 10900
+    assert state.load()["users"]["sent_ids"] == list("1245")
+    assert len(users.sent) == 2
 
 
 def test_cache_without_key(tmp_path, monkeypatch):
@@ -535,15 +476,6 @@ def test_search_late_cursor_catches_new_arrivals(users, monkeypatch):
     assert len(users.sent) == 3
 
 
-def test_search_failed_baseline(batches):
-    state.PATH.unlink()
-    batches.search.side_effect = [([tweet(3)], None), ValueError()]
-    assert cli.main(["run", "--send-latest"]) == 1
-    record = state.load()["users"]
-    assert "last_checked_ts" not in record and not batches.sent
-    assert record["failures"]["2"]["count"] == 1
-
-
 def test_search_latest_leaves_other_posts(batches):
     rows = [([tweet(4)], None), ([tweet(5)], None)]
     batches.search.side_effect = rows * 2
@@ -553,15 +485,15 @@ def test_search_latest_leaves_other_posts(batches):
     assert len(batches.sent) == 2 and "/5" in batches.sent[0] and "/4" in batches.sent[1]
 
 
-def test_search_migration_and_private_preview(users, capsys):
-    legacy = {"user:" + state.rss_url_hash("alice"): state.baseline([tweet(1)], 9000)}
-    next(iter(legacy.values()))["sent_ids"] = ["1"]
-    state.save(legacy)
-    assert cli.main(["test-x"]) == 0
-    assert capsys.readouterr().out == "User batch #1 本页共 2 条\n"
-    assert state.load() == legacy
-    assert cli.main(["run"]) == 0 and len(users.sent) == 1 and "/2" in users.sent[0]
-    assert set(state.load()) == {"users"}
+def test_search_upgrade_after_success(batches):
+    key = "user:" + state.rss_url_hash("alice")
+    state.save({key: dict(last_checked_ts=9000, sent_ids=["8"])})
+    batches.search.side_effect = [([tweet(3)], None), ValueError(), ([], None), ([tweet(4)], None)]
+    assert cli.main(["run"]) == 1 and key in state.load()
+    assert "last_checked_ts" not in state.load()["users"]
+    batches.clock.return_value += 300
+    assert cli.main(["run"]) == 0 and not batches.sent
+    assert set(state.load()) == {"users"} and state.load()["users"]["sent_ids"] == ["4"]
 
 
 def test_search_exact_limit():
@@ -604,65 +536,41 @@ def test_search_backoff_and_lookback(batches, monkeypatch, capsys, status):
         assert all("private00000000" in q for q in calls[before:])
         batches.clock.return_value += 1
     assert state.load()["users"]["cursors"]
-    batches.clock.return_value = 10000 + 8 * 3600
-    batches.user_handler = lambda req: httpx.Response(400, text=str(req.url))
-    assert cli.main(["run"]) == 1
+    batches.clock.return_value = 10000 + 6 * 3600
+    assert cli.main(["run"]) == 1 and state.load()["users"]["cursors"]
+    batches.clock.return_value += 1
+    batches.user_handler = None
+    batches.rows = [tweet(99)]
+    assert cli.main(["run", "--send-latest"]) == 0
     record = state.load()["users"]
-    assert record["scan_since"] == 17200
-    assert "cursors" not in record and "cursor_windows" not in record
+    assert len(batches.sent) == 1 and record["sent_ids"] == ["99"]
+    assert record["last_checked_ts"] == 31601 and record["baseline_id"] == "99"
+    assert not record["failures"] and not {"scan_since", "cursors", "cursor_windows"} & record.keys()
+    assert record["first_seen"][state.rss_url_hash("alice")] == 10000
     logs = capsys.readouterr()
     assert logs.out.count("User batch #2 退避中，跳过") == 6
-    assert "User search 跳过了 2 小时" in logs.out
-    for secret in ("private", "from:", "since:", "filter:", "query"):
+    assert "已跳过约 6 小时" in logs.out
+    for secret in ("alice", "private", "from:", "since:", "filter:", "query"):
         assert secret not in logs.out + logs.err
 
 
-def test_search_frozen_window_over_1000(users, monkeypatch):
-    users.rows = []
+def test_search_id_limit(users):
     assert cli.main(["run"]) == 0
-    users.rows = [dated(i, 10000 + i) for i in range(1, 1052)]
-    users.clock.return_value = 12000
-    sent = []
-    monkeypatch.setattr(cli, "process_post", lambda args, t, *a, **kw: sent.append(t["id"]) or True)
-    assert cli.main(["run", "--max-per-list", "1050"]) == 0
+    records = state.load()
+    record = records["users"]
+    state.remember_users(record, map(str, range(1, 5002)))
+    assert record["sent_ids"] == list(map(str, range(1, 5002)))
+    record.update(cursors={"1": ["old", 9700, 10001]}, scan_since=10000,
+                  failures={"1": dict(count=1, retry_after=10500)})
+    state.save(records)
+    users.clock.return_value = 10100
+    users.rows = [tweet(6000)]
+    assert cli.main(["run"]) == 0 and not users.sent
+    assert "cursor" not in users.params and "since:" not in users.params["query"]
     record = state.load()["users"]
-    assert record["scan_since"] == 10000
-    assert record["sent_ts"] == {str(i): 10000 + i for i in range(1, 1051)}
-    assert record["sent_ids"] == sent
-    users.clock.return_value += 1
-    assert cli.main(["run"]) == 0
-    assert sent == list(map(str, range(1, 1052)))
-    record = state.load()["users"]
-    assert record["last_checked_ts"] == 12001 and "scan_since" not in record
-    assert record["sent_ids"] == sent[51:]
-    assert set(record["sent_ts"]) == set(sent[51:])
-
-
-def test_search_migrate_multiple_users(users, monkeypatch):
-    alice, bob, charlie = map(state.rss_url_hash, ("alice", "bob", "charlie"))
-    monkeypatch.setenv("X_USERNAMES", "Alice,bob,charlie")
-    monkeypatch.setenv("POLL_INTERVAL_MINUTES", "60")
-    state.save({"user:" + alice: dict(last_checked_ts=9200, scan_since=8900, sent_ids=["1"]),
-                "user:" + bob: dict(last_checked_ts=9000, sent_ids=["2"])})
-    users.rows = [dated(1, 9300), dated(2, 9301, "bob"), dated(3, 9400),
-                  dated(4, 9500, "charlie")]
-    assert cli.main(["run"]) == 0
-    assert users.params["query"] == fetcher.search_query(["alice", "bob", "charlie"], 8600)
-    assert len(users.sent) == 1 and "/3" in users.sent[0]
-    assert set(state.load()) == {"users"}
-    record = state.load()["users"]
-    assert record["first_seen"] == {alice: 9200, bob: 9000, charlie: 10000}
-    assert record["sent_ts"] == {"1": 9200, "2": 9000, "3": 9400}
-    assert "baseline_id" not in record
-
-
-def test_search_old_migration_clamped(users, capsys):
-    users.clock.return_value = 37000
-    state.save({"user:" + state.rss_url_hash("alice"): dict(last_checked_ts=1000, sent_ids=[])})
-    users.rows = [dated(1, 36000)]
-    assert cli.main(["run"]) == 0 and len(users.sent) == 1
-    assert users.params["query"] == fetcher.search_query(["alice", "bob"], 15100)
-    assert "User search 跳过了 4 小时" in capsys.readouterr().out
+    assert record["sent_ids"] == ["6000"] and record["baseline_id"] == "6000"
+    assert record["last_checked_ts"] == 10100 and not record["failures"]
+    assert not {"scan_since", "cursors"} & record.keys()
 
 
 def test_search_baseline_blocks_second_page(users):
@@ -685,36 +593,7 @@ def test_search_latest_failed_then_automatic_retry(users):
     users.clock.return_value += 300
     assert cli.main(["run"]) == 0
     assert len(users.sent) == 1 and "/9" in users.sent[0]
-    assert state.load()["users"]["sent_ts"] == {"9": 9000}
-
-
-def test_search_new_member_during_stall(users, monkeypatch):
-    users.rows = []
-    assert cli.main(["run"]) == 0
-    users.user_handler = lambda req: httpx.Response(429)
-    users.clock.return_value += 14400
-    assert cli.main(["run"]) == 1
-    monkeypatch.setenv("X_USERNAMES", "alice,bob,Charlie")
-    assert cli.main(["run"]) == 1  # Layout change resets the previous backoff.
-    record = state.load()["users"]
-    assert record["failures"]["1"]["count"] == 1
-    assert record["first_seen"][state.rss_url_hash("charlie")] == 24400
-    assert "charlie" not in state.PATH.read_text().lower()
-    users.clock.return_value += 300
-    users.user_handler = None
-    users.rows = [dated(1, 13900, "Charlie"), dated(2, 13900), dated(3, 24640, "CHARLIE")]
-    assert cli.main(["run"]) == 0
-    assert [m.split("/status/")[1].split('"')[0] for m in users.sent] == ["2", "3"]
-    assert not state.load()["users"]["failures"]
-
-
-def test_search_cutoff_inclusive():
-    record = {"sent_ids": [], "sent_ts": {}}
-    state.remember_users(record, {str(i): 9700 for i in range(1001)})
-    state.remember_users(record, {"newer": 9699, "older": 9600})
-    state.prune_users(record, 10000)
-    assert len(record["sent_ids"]) == len(record["sent_ts"]) == 1001
-    assert set(record["sent_ts"].values()) == {9700}
+    assert state.load()["users"]["sent_ids"] == ["9"]
 
 
 def test_search_dry_run_bypasses_backoff_without_saving(batches):
@@ -727,10 +606,12 @@ def test_search_dry_run_bypasses_backoff_without_saving(batches):
     assert state.PATH.read_bytes() == saved
 
 
-def test_search_existing_aggregate_missing_dates(users):
-    state.save({"users": dict(last_checked_ts=9800, sent_ids=["1"])})
-    users.rows = [tweet(1, createdAt=None), tweet(2, createdAt=None)]
-    assert cli.main(["run"]) == 0
-    assert state.load()["users"]["sent_ts"] == {"1": 10000, "2": 10000}
-    assert cli.main(["run"]) == 0
-    assert len(users.sent) == 1 and "/2" in users.sent[0]
+@pytest.mark.parametrize("first,args", [(False, []), (False, ["--send-latest"]), (True, ["--send-latest"])])
+def test_search_invalid_metadata(users, first, args):
+    if not first:
+        assert cli.main(["run"]) == 0
+    users.rows = [tweet(3), tweet(4, author=None), tweet(5, author={}),
+                  tweet(6, createdAt="bad"), tweet(7), tweet(8, createdAt=None)]
+    del users.rows[4]["createdAt"]
+    assert cli.main(["run", *args]) == 0
+    assert len(users.sent) == 1 and "/3" in users.sent[0]

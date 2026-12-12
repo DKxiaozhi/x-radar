@@ -32,7 +32,7 @@ flowchart LR
 
 ## Configuration
 
-Mix accounts, lists and RSS as needed. `X_USERNAMES` searches in batches with one shared checkpoint and a five-minute overlap. For many low-volume accounts, estimated savings can reach 99.5% depending on batch count, post volume and pagination.
+Mix accounts, lists and RSS as needed. `X_USERNAMES` searches in batches with one shared checkpoint and a five-minute overlap. For many low-volume accounts, estimated savings can reach 99.5% depending on batch count, post volume and pagination. Upgrading from earlier `X_USERNAMES` state rebuilds the baseline once.
 
 Search indexing has slight latency and may rarely miss a post.
 
