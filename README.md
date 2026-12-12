@@ -57,6 +57,7 @@ flowchart LR
 > 进度存入 Actions 缓存，不提交仓库。配置 X 接口密钥时加密保存。缓存丢失或换密钥后，定时任务只重建基线，不推历史。公开仓库的运行日志人人可见，X 源只显示编号。
 >
 > 公开仓库连续 60 天没有提交等仓库活动，GitHub 会暂停定时任务。留意 GitHub 提醒邮件，在 **Actions** 页面重新启用即可。
+> 定时任务延迟或漏跑？可用 [Cloudflare Workers 每 5 分钟触发一次](cloudflare-worker/README.md)。
 
 ## 本地测试
 
