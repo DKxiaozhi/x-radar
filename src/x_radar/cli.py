@@ -6,6 +6,7 @@ import re
 import sys
 import time
 from datetime import datetime, timedelta, timezone
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
@@ -55,7 +56,8 @@ def quiet_now(hours, now):
     return start <= current < end
 
 
-def monitor(args, http, records, key, translate, deliver, minimum, seen, interval, tz, url=None):
+def monitor(args, http, records, key, translate, deliver, minimum, seen, interval, tz, url=None,
+            username=None, private=False):
     start = int(time.time())
     record = records.get(key)
     if interval and record and start - record["last_checked_ts"] < interval:
@@ -68,14 +70,18 @@ def monitor(args, http, records, key, translate, deliver, minimum, seen, interva
         current_ids = {row["id"] for row in rows}
     else:
         replies, retweets = flag("INCLUDE_REPLIES"), flag("INCLUDE_RETWEETS")
+        floor = None
+        if username and not (first or check):
+            floor = int(record.get("scan_floor", record["baseline_id"]))
         rows, cursor = fetcher.fetch(
             http, setting("TWITTERAPI_IO_KEY"), key,
             since=None if first or check else state.since(record),
             replies=replies, cursor=None if first or check else record.get("cursor"),
             pages=1 if first or check else 3,
+            **({"username": username, "floor": floor} if username else {}),
         )
     if check:
-        for row in rows[-3:][::-1]:
+        for row in ([] if private else rows[-3:][::-1]):
             print(f'@{row["author"]["userName"]} {content(row)}')
         print(f"本页共 {len(rows)} 条")
         return
@@ -93,6 +99,8 @@ def monitor(args, http, records, key, translate, deliver, minimum, seen, interva
             pending = [row for row in rows if row["id"] not in known_ids]
         else:
             pending = state.unseen(record, rows)
+            if username:
+                pending = [t for t in pending if int(t["id"]) > floor]
         if args.send_latest:
             pending = [t for t in pending if allowed(t)][-1:]
         elif not interval and not pending and not cursor and "cursor" not in record:
@@ -122,7 +130,8 @@ def monitor(args, http, records, key, translate, deliver, minimum, seen, interva
             if result["fallback"] or translator.LEVELS.index(result["importance"]) >= minimum:
                 message = notifier.notification(tweet, result, tz, original=original, style=args.style)
                 if args.dry_run:
-                    print(notifier.render(message))
+                    if not private:
+                        print(notifier.render(message))
                 elif not deliver(message):
                     # A fresh baseline would otherwise hide this failed --send-latest item.
                     if first:
@@ -153,6 +162,9 @@ def monitor(args, http, records, key, translate, deliver, minimum, seen, interva
         record["cursor"] = cursor
         record.setdefault("scan_started", start)
     else:
+        # Advance only after all pages and deliveries have completed.
+        if username and not args.send_latest:
+            record["scan_floor"] = record["last_seen_id"]
         record.pop("cursor", None)
         scan_start = record.pop("scan_started", start)
         record.pop("scan_since", None)
@@ -164,17 +176,24 @@ def monitor(args, http, records, key, translate, deliver, minimum, seen, interva
 
 def configured_sources(args):
     ids = list(dict.fromkeys(setting("X_LIST_IDS").replace(",", " ").split()))
+    users = {}
+    for value in setting("X_USERNAMES").split(","):
+        name = value.strip().removeprefix("@").lower()
+        if name:
+            if not re.fullmatch(r"[a-z0-9_]{1,15}", name):
+                raise SystemExit("X_USERNAMES 格式错误")
+            users["user:" + state.rss_url_hash(name)] = name
     feeds = {} if args.command == "test-x" else {
         rss_fetcher.source_key(url): url for url in feed_urls()
     }
-    if not ids and not feeds:
-        raise SystemExit("请至少配置 X_LIST_IDS 或 RSS_FEED_URLS" if args.command == "run"
-                         else "缺少配置 X_LIST_IDS")
+    if not ids and not users and not feeds:
+        raise SystemExit("请至少配置 X_USERNAMES、X_LIST_IDS 或 RSS_FEED_URLS" if args.command == "run"
+                         else "缺少配置 X_USERNAMES 或 X_LIST_IDS")
     if not all(i.isascii() and i.isdigit() for i in ids):
         raise SystemExit("X_LIST_IDS 应为逗号分隔的数字 ID")
-    if ids:
+    if ids or users:
         required("TWITTERAPI_IO_KEY")
-    return ids, feeds
+    return ids, users, feeds
 
 
 def execute(args, http, config, sources=None):
@@ -191,7 +210,7 @@ def execute(args, http, config, sources=None):
         print("Telegram 已确认发送")
         return 0
     if args.command in ("test-llm", "test-gemini"):
-        print(f"provider={config.provider} model={config.model} base_url={config.base_url}")
+        print(f"provider={config.provider} model={config.model} base_url={urlsplit(config.base_url).hostname or ''}")
         result = translate("We've released a faster reasoning model with half the API cost.")
         print(json.dumps(result, ensure_ascii=False))
         return int(result["fallback"])
@@ -211,7 +230,7 @@ def execute(args, http, config, sources=None):
             )
             return int(not notifier.broadcast(channels, message, verbose=True))
 
-    ids, feeds = sources
+    ids, users, feeds = sources
     interval = 0
     tz = display_timezone() if args.command == "run" else None
     if args.command == "run" and not (args.send_latest or args.dry_run):
@@ -230,16 +249,19 @@ def execute(args, http, config, sources=None):
     records = {}
     if args.command == "run":
         records = state.load()
-    seen = {tid for key in ids for tid in records.get(key, {}).get("sent_ids", [])}
+    seen = {tid for key in [*ids, *users] for tid in records.get(key, {}).get("sent_ids", [])}
     rss_seen = {h for key in feeds for h in records.get(key, {}).get("url_hashes", [])}
     failed = False
-    for index, key in enumerate([*ids, *feeds], 1):
+    sources = ((key, f"{kind} #{index}")
+               for kind, keys in (("List", ids), ("User", users), ("RSS", feeds))
+               for index, key in enumerate(keys, 1))
+    for key, label in sources:
         url = feeds.get(key)
-        label = f"RSS #{index - len(ids)}" if url else f"List #{index}"
         known = rss_seen if url else seen
         try:
             monitor(args, http, records, key, translate, deliver,
-                    translator.LEVELS.index(threshold), known, interval, tz, url)
+                    translator.LEVELS.index(threshold), known, interval, tz, url,
+                    username=users.get(key), private=bool(users))
             print(f"{label} 检查完成")
         except Exception as exc:
             # HTTP exceptions can include the bot token in the URL.
@@ -272,7 +294,7 @@ def preview_rss(url):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(prog="x-radar", description="X List 和 RSS / Atom 推送")
+    parser = argparse.ArgumentParser(prog="x-radar", description="X 用户、X List 和 RSS / Atom 推送")
     commands = parser.add_subparsers(dest="command", required=True)
     run = commands.add_parser("run", help="增量检查各数据源")
     run.add_argument("--dry-run", action="store_true", help="只预览，不推送、不写状态")

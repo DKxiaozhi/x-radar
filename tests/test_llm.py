@@ -86,3 +86,15 @@ def test_rest_failure_preserves_post(failure, capsys):
         result = translator.analyze(config, http, "original")
     assert result["fallback"] and result["translation"] == "original"
     assert "secret" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("key", ["relay-key", ""])
+def test_custom_base_key(key, monkeypatch, capsys):
+    env = {"LLM_BASE_URL": "https://name:pass@relay.example:8080/private?token=hidden",
+           "OPENAI_API_KEY": "openai-key", "LLM_API_KEY": key}
+    config = translator.resolve(env)
+    assert config.provider == "openai" and config.api_key == key
+    monkeypatch.setattr(translator, "analyze", lambda *args: {"fallback": False})
+    from argparse import Namespace
+    assert cli.execute(Namespace(command="test-llm"), None, config) == 0
+    assert capsys.readouterr().out.splitlines()[0].endswith("base_url=relay.example")

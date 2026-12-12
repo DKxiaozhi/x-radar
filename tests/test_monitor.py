@@ -99,6 +99,7 @@ def system(monkeypatch, tmp_path):
     monkeypatch.setenv("X_LIST_IDS", "10")
     monkeypatch.setenv("MIN_IMPORTANCE", "low")
     api = Mock()
+    api.user_handler = None
     api.rows = [tweet(2), tweet(1)]
     api.fail = False
     api.sent = []
@@ -107,6 +108,8 @@ def system(monkeypatch, tmp_path):
 
     def handle(req):
         if req.method == "GET":
+            if api.user_handler:
+                return api.user_handler(req)
             api.params = req.url.params
             return httpx.Response(200, json=page(api.rows))
         assert str(req.url) == "https://api.telegram.org/botfake/sendMessage"
@@ -278,3 +281,60 @@ def test_throttled_cursor_preserves_window(system, monkeypatch):
         assert cli.main(["run"]) == 0
     assert [c.kwargs["since"] for c in fetch.call_args_list] == [9940, 9940, 10840]
     assert fetch.call_args_list[1].kwargs["cursor"] == "next"
+
+
+def test_private_sources(system, monkeypatch, capsys):
+    monkeypatch.setenv("X_USERNAMES", " @Alice, alice , ,BOB,@Bob ")
+    assert cli.main(["run"]) == 0 and not system.sent
+    assert set(state.load()) == {"10", "user:" + state.rss_url_hash("alice"),
+                                 "user:" + state.rss_url_hash("bob")}
+    assert "alice" not in state.PATH.read_text()
+    system.rows.append(tweet(3, text="@alice"))
+    for args in (["test-x"], ["run", "--dry-run"], ["run"]):
+        assert cli.main(args) == 0
+    assert len(system.sent) == 1
+    logs = capsys.readouterr()
+    assert "User #2" in logs.out
+    assert "alice" not in (logs.out + logs.err).lower()
+    state.PATH.unlink()
+    assert cli.main(["run"]) == 0 and len(system.sent) == 1
+
+
+def test_user_pages(system, monkeypatch):
+    monkeypatch.delenv("X_LIST_IDS")
+    monkeypatch.setenv("X_USERNAMES", "@Alice")
+    pages = [
+        ([tweet(1)], "old"), ([tweet(6)], "tl:a"), ([tweet(5, isReply=True)], "b"),
+        ([tweet(4, retweeted_tweet={})], "c"), ([tweet(3), tweet(1)], "old"),
+    ]
+    cursors = []
+
+    def handle(req):
+        assert req.url.path == "/twitter/user/last_tweets"
+        params = req.url.params
+        assert params["userName"] == "alice" and params["includeReplies"] == "false"
+        assert "sinceTime" not in params and "listId" not in params
+        cursors.append(params.get("cursor"))
+        rows, cursor = pages.pop(0)
+        return httpx.Response(200, json={"status": "success", "data": {"tweets": rows},
+                                         "has_next_page": True, "next_cursor": cursor})
+
+    system.user_handler = handle
+    for count in (0, 1, 2):
+        assert cli.main(["run"]) == 0 and len(system.sent) == count
+    assert cursors == [None, None, "tl:a", "b", "c"]
+    assert "cursor" not in next(iter(state.load().values()))
+
+
+def test_cache_rotation(tmp_path, monkeypatch):
+    from x_radar import cache
+
+    monkeypatch.chdir(tmp_path)
+    state.save({"10": {"sent_ids": ["1234567890"]}})
+    cache.transform("save", "fake")
+    assert "1234567890" not in state.PATH.read_text()
+    cache.transform("restore", "fake")
+    assert state.load()["10"]["sent_ids"] == ["1234567890"]
+    cache.transform("save", "fake")
+    cache.transform("restore", "rotated")
+    assert state.load() == {}

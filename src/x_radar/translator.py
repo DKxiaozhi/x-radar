@@ -45,7 +45,9 @@ def resolve(env=None):
     base = get("LLM_BASE_URL")
     compatible = base or get("OPENAI_BASE_URL")
     if provider == "auto":
-        if get("GEMINI_API_KEY"):
+        if base:
+            provider = "openai"
+        elif get("GEMINI_API_KEY"):
             provider = "gemini"
         elif get("OPENAI_API_KEY") or (key and compatible):
             provider = "openai"
@@ -53,7 +55,8 @@ def resolve(env=None):
             provider = "anthropic"
         else:
             provider = "openai" if key else "none"
-        key = get(provider.upper() + "_API_KEY") or key
+        if not base:
+            key = get(provider.upper() + "_API_KEY") or key
     if provider not in DEFAULTS:
         raise SystemExit("LLM_PROVIDER 应为 auto、gemini、openai、anthropic 或 none")
     if provider == "none":
@@ -65,7 +68,7 @@ def resolve(env=None):
         url = base or url
     prefix = provider.upper()
     return Config(provider, get("LLM_MODEL") or get(prefix + "_MODEL") or model,
-                  url.rstrip("/"), key or get(prefix + "_API_KEY"),
+                  url.rstrip("/"), key if base else key or get(prefix + "_API_KEY"),
                   get("TARGET_LANGUAGE") or "简体中文")
 
 

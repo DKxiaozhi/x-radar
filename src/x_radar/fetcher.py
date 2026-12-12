@@ -4,6 +4,7 @@ from email.utils import parsedate_to_datetime
 import httpx
 
 URL = "https://api.twitterapi.io/twitter/list/tweets"
+USER_URL = "https://api.twitterapi.io/twitter/user/last_tweets"
 
 
 def timestamp(tweet):
@@ -25,9 +26,11 @@ def eligible(tweet, replies, retweets):
 
 
 def fetch(client: httpx.Client, key, list_id, since=None, replies=False,
-          cursor=None, pages=3):
+          cursor=None, pages=3, username=None, floor=None):
     params = {"listId": list_id, "includeReplies": str(replies).lower()}
-    if since is not None:
+    if username:
+        params = {"userName": username, "includeReplies": str(replies).lower()}
+    elif since is not None:
         params["sinceTime"] = since
     items = {}
     visited = set()
@@ -35,18 +38,22 @@ def fetch(client: httpx.Client, key, list_id, since=None, replies=False,
         if cursor:
             params["cursor"] = cursor
             visited.add(cursor)
-        result = client.get(URL, headers={"X-API-Key": key}, params=params)
+        result = client.get(USER_URL if username else URL, headers={"X-API-Key": key}, params=params)
         result.raise_for_status()
         data = result.json()
-        if data.get("status") != "success" or not isinstance(data.get("tweets"), list):
+        payload = data.get("data", data) if username else data
+        tweets = payload.get("tweets") if isinstance(payload, dict) else None
+        if data.get("status") != "success" or not isinstance(tweets, list):
             raise ValueError("TwitterAPI.io 返回错误")
-        for tweet in data["tweets"]:
+        for tweet in tweets:
             key_id = str(tweet["id"])
             if not key_id.isascii() or not key_id.isdigit():
                 raise ValueError("推文 ID 异常")
             tweet["id"] = key_id
             items[key_id] = tweet
-        if not data.get("has_next_page"):
+        # User timelines are newest first and have no sinceTime parameter.
+        reached = floor is not None and any(int(t["id"]) <= floor for t in tweets)
+        if reached or not data.get("has_next_page"):
             cursor = None
             break
         cursor = data.get("next_cursor")
