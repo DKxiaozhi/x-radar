@@ -1,10 +1,10 @@
-from datetime import datetime
+from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 
 import httpx
 
 URL = "https://api.twitterapi.io/twitter/list/tweets"
-USER_URL = "https://api.twitterapi.io/twitter/user/last_tweets"
+SEARCH_URL = "https://api.twitterapi.io/twitter/tweet/advanced_search"
 
 
 def timestamp(tweet):
@@ -25,25 +25,72 @@ def eligible(tweet, replies, retweets):
     )
 
 
+def search_query(batch, since=None, replies=False, retweets=False):
+    terms = " OR ".join(f"from:{name}" for name in batch)
+    query = f"({terms})" if len(batch) > 1 else terms
+    if since is not None:
+        date = datetime.fromtimestamp(since, timezone.utc)
+        query += f" since:{date:%Y-%m-%d_%H:%M:%S_UTC}"
+    if not replies:
+        query += " -filter:replies"
+    if not retweets:
+        query += " -filter:retweets"
+    return query
+
+
+def search_batches(usernames, replies=False, retweets=False, max_length=512):
+    # Reserve the exact incremental suffix even on the first, undated poll.
+    limit = min(max_length, 512)
+    batches = []
+    batch = []
+    for name in usernames:
+        if len(search_query(batch + [name], 0, replies, retweets)) > limit:
+            if not batch or len(search_query([name], 0, replies, retweets)) > limit:
+                raise ValueError("搜索条件过长")
+            batches.append(batch)
+            batch = []
+        batch.append(name)
+    if batch:
+        batches.append(batch)
+    return batches
+
+
+def fetch_search(client: httpx.Client, key, batch, since=None, replies=False,
+                 retweets=False, cursor=None, pages=3):
+    query = search_query(batch, since, replies, retweets)
+    if len(query) > 512:
+        raise ValueError("搜索条件过长")
+    params = {"query": query, "queryType": "Latest"}
+    return _pages(client, key, SEARCH_URL, params, cursor, pages)
+
+
 def fetch(client: httpx.Client, key, list_id, since=None, replies=False,
-          cursor=None, pages=3, username=None, floor=None):
+          cursor=None, pages=3):
     params = {"listId": list_id, "includeReplies": str(replies).lower()}
-    if username:
-        params = {"userName": username, "includeReplies": str(replies).lower()}
-    elif since is not None:
+    if since is not None:
         params["sinceTime"] = since
+    return _pages(client, key, URL, params, cursor, pages)
+
+
+def _pages(client, key, url, params, cursor, pages):
     items = {}
     visited = set()
     for _ in range(pages):
         if cursor:
             params["cursor"] = cursor
             visited.add(cursor)
-        result = client.get(USER_URL if username else URL, headers={"X-API-Key": key}, params=params)
+        result = client.get(url, headers={"X-API-Key": key}, params=params)
         result.raise_for_status()
         data = result.json()
-        payload = data.get("data", data) if username else data
-        tweets = payload.get("tweets") if isinstance(payload, dict) else None
-        if data.get("status") != "success" or not isinstance(tweets, list):
+        if not isinstance(data, dict) or data.get("status") == "error":
+            raise ValueError("TwitterAPI.io 返回错误")
+        tweets = data.get("tweets")
+        if url == SEARCH_URL:
+            if not isinstance(tweets, list) and isinstance(data.get("data"), dict):
+                tweets = data["data"].get("tweets")
+        elif data.get("status") != "success":
+            raise ValueError("TwitterAPI.io 返回错误")
+        if not isinstance(tweets, list):
             raise ValueError("TwitterAPI.io 返回错误")
         for tweet in tweets:
             key_id = str(tweet["id"])
@@ -51,12 +98,10 @@ def fetch(client: httpx.Client, key, list_id, since=None, replies=False,
                 raise ValueError("推文 ID 异常")
             tweet["id"] = key_id
             items[key_id] = tweet
-        # User timelines are newest first and have no sinceTime parameter.
-        reached = floor is not None and any(int(t["id"]) <= floor for t in tweets)
-        if reached or not data.get("has_next_page"):
+        if not data.get("has_next_page"):
             cursor = None
             break
         cursor = data.get("next_cursor")
-        if not cursor or cursor in visited:
+        if not isinstance(cursor, str) or not cursor or cursor in visited:
             raise ValueError("分页游标异常")
     return sorted(items.values(), key=lambda t: int(t["id"])), cursor

@@ -33,4 +33,4 @@ def transform(mode, secret):
 
 
 if __name__ == "__main__":
-    transform(sys.argv[1], os.environ["TWITTERAPI_IO_KEY"].strip())
+    transform(sys.argv[1], os.environ.get("TWITTERAPI_IO_KEY", "").strip())
