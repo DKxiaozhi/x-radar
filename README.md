@@ -50,6 +50,7 @@ flowchart LR
 | Variable | `TARGET_LANGUAGE` | 译文语言，默认 `简体中文` |
 | Variable | `MIN_IMPORTANCE` | AI 推送阈值，默认 `low`，可选 `medium` 或 `high` |
 | Variable | `POLL_INTERVAL_MINUTES` | 每个源的最短检查间隔，默认 `0` 不限 |
+| Variable | `TWITTERAPI_MIN_INTERVAL_SECONDS` | TwitterAPI.io 请求间隔，默认 `5` 秒 |
 | Variable | `QUIET_HOURS`、`DISPLAY_TIMEZONE` | 如 `23:30-08:00`，默认时区 `Asia/Shanghai` |
 | Variable | `MESSAGE_STYLE` | `default` 标准（默认） / `brief` 快讯 / `bilingual` 双语 |
 

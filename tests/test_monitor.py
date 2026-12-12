@@ -22,7 +22,8 @@ def page(rows, cursor=None):
 RESULT = dict(importance="medium", tag="观点", summary="摘要", translation="内容")
 
 
-def test_fetch():
+def test_fetch(monkeypatch):
+    monkeypatch.setenv("TWITTERAPI_MIN_INTERVAL_SECONDS", "0")
     requests = []
 
     def handle(req):
@@ -97,6 +98,7 @@ def system(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     for name in ("TWITTERAPI_IO_KEY", "GEMINI_API_KEY", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"):
         monkeypatch.setenv(name, "fake")
+    monkeypatch.setenv("TWITTERAPI_MIN_INTERVAL_SECONDS", "0")
     monkeypatch.setenv("X_LIST_IDS", "10")
     monkeypatch.setenv("MIN_IMPORTANCE", "low")
     api = Mock()
@@ -512,6 +514,7 @@ def dated(i, ts, name="alice"):
 
 @pytest.mark.parametrize("status", [429, 400])
 def test_search_backoff_and_lookback(batches, monkeypatch, capsys, status):
+    monkeypatch.setattr(fetcher.time, "sleep", lambda seconds: None)
     calls = []
 
     def handle(req):
