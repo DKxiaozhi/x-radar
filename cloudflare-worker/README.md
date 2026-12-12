@@ -17,7 +17,7 @@ GitHub Actions 免费公开仓库的 `schedule` 有时会延迟或漏跑。Worke
 3. Settings → Trigger Events → Cron Triggers，添加 `*/5 * * * *` 并保存。
 4. 等待 [Cron 配置生效](https://developers.cloudflare.com/workers/configuration/cron-triggers/)（可能需 15 分钟），在 GitHub → Actions → X Radar 查看手动触发的运行记录。
 
-可保留 GitHub `schedule` 作为备份。现有 `concurrency` 组会防止重叠运行，但两个触发源仍可能先后执行。若已充值 TwitterAPI.io，可在 GitHub 仓库 Settings → Secrets and variables → Actions → Variables 将 `TWITTERAPI_MIN_INTERVAL_SECONDS` 调低至 `1` 或 `0`。
+Cloudflare Worker 是唯一的定时触发方式。GitHub fine-grained PAT 到期后 Worker 会停止触发，需要重新生成并更新 Cloudflare 中的 `GITHUB_PAT`。若已充值 TwitterAPI.io，可在 GitHub 仓库 Settings → Secrets and variables → Actions → Variables 将 `TWITTERAPI_MIN_INTERVAL_SECONDS` 调低至 `1` 或 `0`。
 
 ## 备选方案：Wrangler CLI
 

@@ -167,7 +167,8 @@ def test_checks(system):
 def test_workflow():
     data = yaml.safe_load(Path(".github/workflows/monitor.yml").read_text(encoding="utf-8"))
     triggers = data.get("on", data.get(True))
-    assert triggers["schedule"] == [{"cron": "*/5 * * * *"}]
+    assert "schedule" not in triggers
+    assert "workflow_dispatch" in triggers
     assert triggers["workflow_dispatch"]["inputs"]["send_latest"]["type"] == "boolean"
 
 

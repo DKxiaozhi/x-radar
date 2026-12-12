@@ -1,9 +1,5 @@
 name: X Radar
 on:
-  schedule:
-    # cron 不支持引用 vars。可直接修改下行，或设置 Repository Variable
-    # POLL_INTERVAL_MINUTES 控制抓取间隔，无需修改工作流。
-    - cron: "*/5 * * * *"
   workflow_dispatch:
     inputs:
       send_latest:
